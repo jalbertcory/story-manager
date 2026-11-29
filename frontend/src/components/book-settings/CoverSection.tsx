@@ -1,10 +1,12 @@
 import { useRef, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
+  bumpCoverVersion,
   getApiCoverUrl,
   retryBookCover,
   setBookCoverUrl,
   uploadBookCover,
+  useCoverVersions,
 } from "../../api/covers";
 import { invalidateBookViews, queryKeys } from "../../lib/queryKeys";
 import type { Book } from "../../types";
@@ -20,14 +22,9 @@ export default function CoverSection({
   const coverInputRef = useRef<HTMLInputElement>(null);
   const [coverUrl, setCoverUrl] = useState("");
 
-  // Cover files live at a deterministic URL (/api/covers/{book_id}), so the
-  // browser happily caches them. Whenever any cover mutation succeeds we bump
-  // `coverVersion` and append it as a cache-busting query param on the <img>,
-  // forcing the browser to fetch the freshly-written file.
-  const [coverVersion, setCoverVersion] = useState(0);
-  const bumpCoverVersion = () => setCoverVersion((v) => v + 1);
+  useCoverVersions();
   const coverSaved = () => {
-    bumpCoverVersion();
+    bumpCoverVersion(book.id);
     invalidateBookViews(queryClient, book.id);
     void queryClient.invalidateQueries({
       queryKey: queryKeys.books.detail(book.id),
@@ -61,7 +58,7 @@ export default function CoverSection({
     <div className="settings-cover-aside">
       {book.cover_path ? (
         <img
-          src={`${getApiCoverUrl(book.id)}?v=${coverVersion}`}
+          src={getApiCoverUrl(book.id)}
           alt="Cover"
           className="settings-cover-img"
         />

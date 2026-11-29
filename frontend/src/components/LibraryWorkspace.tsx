@@ -20,6 +20,7 @@ import {
 import useLibraryCatalog from "../hooks/useLibraryCatalog";
 import useDebouncedValue from "../hooks/useDebouncedValue";
 import { BookRow } from "./book-list/BookCards";
+import { QuickEditButton } from "./QuickEditDialog";
 import StandaloneTagAction from "./book-list/StandaloneTagAction";
 import LibraryGroups from "./library/LibraryGroups";
 import LibraryToolbar from "./library/LibraryToolbar";
@@ -348,6 +349,7 @@ export default function LibraryWorkspace({
               book={book}
               onEdit={openBook}
               status={updateStatus(book.id)}
+              actions={<QuickEditButton book={book} />}
             />
           ))}
         </div>
@@ -424,7 +426,9 @@ export default function LibraryWorkspace({
                       book={book}
                       seriesOptions={allSeries.data}
                     />
-                  ) : null
+                  ) : (
+                    <QuickEditButton book={book} />
+                  )
                 }
                 subtitle={
                   book.series

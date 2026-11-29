@@ -8,7 +8,8 @@ import {
   refreshBook,
 } from "../api/books";
 import { getLibraryBookInfo, getWebChecks } from "../api/library";
-import { getApiCoverUrl } from "../api/covers";
+import { getApiCoverUrl, useCoverVersions } from "../api/covers";
+import QuickEditDialog from "./QuickEditDialog";
 import { sanitizeChapterHtml } from "../lib/chapterHtml";
 import UniverseMembership from "./UniverseMembership";
 import StoryRecap from "./StoryRecap";
@@ -32,6 +33,8 @@ export default function BookOverview({
   const [chaptersOpen, setChaptersOpen] = useState(false);
   const [chapterSearch, setChapterSearch] = useState("");
   const [recapOpen, setRecapOpen] = useState(false);
+  const [quickEditOpen, setQuickEditOpen] = useState(false);
+  useCoverVersions();
   const info = useQuery({
     queryKey: queryKeys.libraryBookInfo.detail(book.id),
     queryFn: ({ signal }) => getLibraryBookInfo(book.id, { signal }),
@@ -120,15 +123,25 @@ export default function BookOverview({
             : undefined
         }
       >
-        {book.cover_path ? (
-          <img
-            className="book-hero-cover"
-            src={getApiCoverUrl(book.id)}
-            alt={`${book.title} cover`}
-          />
-        ) : (
-          <div className="book-hero-cover cover-placeholder">No cover</div>
-        )}
+        <button
+          type="button"
+          className="book-hero-cover-button"
+          onClick={() => setQuickEditOpen(true)}
+          aria-label={book.cover_path ? "Change cover" : "Add a cover"}
+          title={book.cover_path ? "Change cover" : "Add a cover"}
+        >
+          {book.cover_path ? (
+            <img
+              className="book-hero-cover"
+              src={getApiCoverUrl(book.id)}
+              alt={`${book.title} cover`}
+            />
+          ) : (
+            <span className="book-hero-cover cover-placeholder">
+              Add a cover
+            </span>
+          )}
+        </button>
         <div className="book-hero-copy">
           <h2>{book.title}</h2>
           <p className="book-hero-author">{book.author || "Unknown author"}</p>
@@ -163,13 +176,20 @@ export default function BookOverview({
                 Listen
               </button>
             )}
-            <button onClick={() => onSection("details")}>
+            <button onClick={() => setQuickEditOpen(true)}>
               <Icon name="edit" size={16} />
+              Quick edit
+            </button>
+            <button onClick={() => onSection("details")}>
+              <Icon name="settings" size={16} />
               Edit details
             </button>
           </div>
         </div>
       </div>
+      {quickEditOpen && (
+        <QuickEditDialog book={book} onClose={() => setQuickEditOpen(false)} />
+      )}
       {!book.current_path && (
         <p className="workspace-notice">
           {book.download_status === "pending"

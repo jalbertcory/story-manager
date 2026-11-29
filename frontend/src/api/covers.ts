@@ -1,3 +1,4 @@
+import { useSyncExternalStore } from "react";
 import { api, apiUrl, unwrap, multipart } from "./client";
 
 export function uploadBookCover(bookId: number, file: File) {
@@ -30,6 +31,34 @@ export function setBookCoverUrl(bookId: number, url: string) {
   );
 }
 
+// Cover files live at a deterministic URL, so the browser caches them. Each
+// time a cover changes in this session its version is bumped and appended as
+// a cache-busting query parameter, and subscribed components re-render so
+// every copy of the cover on screen shows the new image.
+const coverVersions = new Map<number, number>();
+const coverListeners = new Set<() => void>();
+let coverChanges = 0;
+
+export function bumpCoverVersion(bookId: number) {
+  coverVersions.set(bookId, (coverVersions.get(bookId) ?? 0) + 1);
+  coverChanges += 1;
+  for (const listener of coverListeners) listener();
+}
+
+function subscribeToCovers(listener: () => void) {
+  coverListeners.add(listener);
+  return () => {
+    coverListeners.delete(listener);
+  };
+}
+
+/** Re-renders the calling component whenever any cover changes. */
+export function useCoverVersions() {
+  return useSyncExternalStore(subscribeToCovers, () => coverChanges);
+}
+
 export function getApiCoverUrl(bookId: number) {
-  return apiUrl("/api/covers/{book_id}", { book_id: bookId });
+  const url = apiUrl("/api/covers/{book_id}", { book_id: bookId });
+  const version = coverVersions.get(bookId);
+  return version ? `${url}?v=${version}` : url;
 }

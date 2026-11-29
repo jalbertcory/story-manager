@@ -1,6 +1,7 @@
 import type { MouseEvent, ReactNode, SyntheticEvent } from "react";
 import type { CatalogBook, OpenBook } from "../../types";
 import { getCoverUrl } from "./catalogDisplay";
+import { useCoverVersions } from "../../api/covers";
 import { buildBookPath } from "../../lib/navigation";
 
 const NO_COVER_SVG =
@@ -166,6 +167,7 @@ export function BookRow({
   subtitle?: ReactNode;
   status?: { tone: string; label: string } | null;
 }) {
+  useCoverVersions();
   const genreTags = getEffectiveGenreTags(book);
 
   const handleClick = (e: MouseEvent<HTMLAnchorElement>) => {
