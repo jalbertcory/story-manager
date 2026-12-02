@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # Pinned tool and runtime images. Dependabot keeps these tags current.
-FROM ghcr.io/astral-sh/uv:0.13.6 AS uv
+FROM ghcr.io/astral-sh/uv:0.13.10 AS uv
 
 # ---------------------------------------------------------------------------
 # Frontend build. Only the compiled dist/ directory reaches the final image, so

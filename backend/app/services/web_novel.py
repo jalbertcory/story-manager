@@ -138,7 +138,7 @@ def _build_lossless_chapter_merge(
     def historical_chapter(chapter_id: str, index: int) -> ChapterRecord:
         url = existing_by_id[chapter_id]
         metadata = existing_data.get(url, {})
-        title = metadata.get("chapterorigtitle") or metadata.get("chaptertitle") or f"Chapter {index + 1}"
+        title = metadata.get("site_title") or metadata.get("origchapter") or metadata.get("title") or f"Chapter {index + 1}"
         return {"title": str(title), "url": url}
 
     before_anchor: dict[str, list[ChapterRecord]] = {}
@@ -307,7 +307,7 @@ def _run_fff_lossless_update(
             )
 
         _realign_adapter_chapter_index(adapter, remote_chapters, merge.chapters)
-        adapter.chapterUrls = merge.chapters
+        adapter.chapterInfos = merge.chapters
         adapter.story.setMetadata("numChapters", len(merge.chapters))
         (
             _,

@@ -4,8 +4,8 @@ version = "0.1.0"
 description = "Local Qwen3-TTS adapter for Story Manager"
 requires-python = ">=3.12,<3.14"
 dependencies = [
-    "fastapi==0.143.0",
-    "numpy==2.4.6",
+    "fastapi==0.165.0",
+    "numpy==2.5.4",
     "onnxruntime>=1.22,<2",
     "peft>=0.17,<1",
     "pydub==0.25.1",

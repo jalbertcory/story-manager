@@ -218,8 +218,6 @@ It keeps clearance cookies in memory and uses the same User-Agent for the challe
 Each challenged request gets one solve attempt and one retry, with a ten-second computation limit.
 Unsupported or rejected challenges fail the job and preserve the saved EPUB.
 Royal Road jobs also disable `continue_on_chapter_error` so errors cannot become chapter content.
-The handler also adapts legacy description markup for FanFicFare 4.62.0 until a release includes the
-[upstream description fix](https://github.com/JimmXinu/FanFicFare/commit/496f459d99360ff8f5fc0a56c47761a60242dc87).
 
 To check the workaround against Royal Road, run the opt-in smoke test:
 

@@ -80,25 +80,6 @@ def _is_cloudflare(response: requests.Response) -> bool:
     return soup.title is not None and "just a moment" in soup.title.get_text().lower()
 
 
-def _legacy_description_compatibility(response: requests.Response) -> requests.Response:
-    # FFF 4.62.0 expects hidden-content, but RR now also uses other classes.
-    # Remove after upgrading to a release containing upstream fix 496f459d:
-    # https://github.com/JimmXinu/FanFicFare/commit/496f459d99360ff8f5fc0a56c47761a60242dc87
-    if b"books:author" not in response.content:
-        return response
-    soup = BeautifulSoup(response.content, "html.parser")
-    if soup.select_one("table#chapters") is not None and soup.select_one("div.description div.hidden-content") is None:
-        description = soup.select_one("div.description div")
-        if description is not None:
-            description["class"] = [name for name in description.get_attribute_list("class") if name is not None] + [
-                "hidden-content"
-            ]
-            response._content = str(soup).encode("utf-8")
-            response.encoding = "utf-8"
-            response.headers.pop("Content-Length", None)
-    return response
-
-
 @dataclass(frozen=True)
 class _FlareSolverr:
     endpoint: str
@@ -142,7 +123,7 @@ class _FlareSolverr:
         if _is_cloudflare(result) or _read_challenge(result) is not None:
             raise RoyalRoadChallengeError("FlareSolverr returned another Royal Road bot challenge. Try again later.")
         response.close()
-        return _legacy_description_compatibility(result)
+        return result
 
 
 class _RequestsFetcher(Protocol):
@@ -274,7 +255,7 @@ def _install_handler(session: requests.Session, user_agent: str, browser: _Flare
             return browser.fetch(response)
         challenge = _read_challenge(response)
         if challenge is None:
-            return _legacy_description_compatibility(response)
+            return response
         if response.request.method != "GET":
             raise RoyalRoadChallengeError("Royal Road challenged a non-GET request; refusing to replay it.")
         _merge_cookies(session, response.cookies)
@@ -322,7 +303,7 @@ def _install_handler(session: requests.Session, user_agent: str, browser: _Flare
         result.raise_for_status()
         _merge_cookies(session, result.cookies)
         _remember_clearance(session, key)
-        return _legacy_description_compatibility(result)
+        return result
 
     session.hooks.setdefault("response", []).append(handle)
 

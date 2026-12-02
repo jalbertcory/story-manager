@@ -43,12 +43,12 @@ def test_live_challenged_download_and_lossless_update(tmp_path, monkeypatch):
 
     def limited_metadata(adapter):
         extract(adapter)
-        remote = adapter.chapterUrls
+        remote = adapter.chapterInfos
         assert len(remote) >= 3
         kept = [remote[index] for index in selected]
         old_index = adapter.chapterURLIndex
         adapter.chapterURLIndex = {key: selected.index(index) for key, index in old_index.items() if index in selected}
-        adapter.chapterUrls = kept
+        adapter.chapterInfos = kept
         adapter.story.setMetadata("numChapters", len(kept))
 
     monkeypatch.setattr(RoyalRoadAdapter, "extractChapterUrlsAndMetadata", limited_metadata)

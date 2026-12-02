@@ -41,7 +41,7 @@ class Story(Protocol):
 
 
 class UpdateAdapter(ChapterNormalizer, Protocol):
-    chapterUrls: list[ChapterRecord]
+    chapterInfos: list[ChapterRecord]
     story: Story
     oldchapters: list[Tag]
     oldimgs: OldImages

@@ -71,7 +71,7 @@ def set_dc_source(filepath: Path, source_url: str):
 
 def test_build_lossless_chapter_merge_preserves_stubbed_chapters_and_appends_new_ones():
     existing_urls = [f"https://example.com/chapter/{chapter}" for chapter in range(1, 7)]
-    existing_data = {url: {"chapterorigtitle": f"Chapter {index}"} for index, url in enumerate(existing_urls, start=1)}
+    existing_data = {url: {"origchapter": f"Archived chapter {index}"} for index, url in enumerate(existing_urls, start=1)}
     remote_chapters = [
         {"title": f"Chapter {chapter}", "url": f"https://example.com/chapter/{chapter}"} for chapter in (1, 2, 5, 6, 7)
     ]
@@ -86,6 +86,7 @@ def test_build_lossless_chapter_merge_preserves_stubbed_chapters_and_appends_new
     assert [chapter["url"] for chapter in merge.chapters] == [
         f"https://example.com/chapter/{chapter}" for chapter in range(1, 8)
     ]
+    assert [chapter["title"] for chapter in merge.chapters[2:4]] == ["Archived chapter 3", "Archived chapter 4"]
     assert len(merge.historical_ids) == 2
     assert len(merge.new_ids) == 1
 
@@ -103,7 +104,7 @@ def test_build_lossless_chapter_merge_refuses_unrelated_source():
 def test_realign_adapter_chapter_index_after_historical_insert():
     class IndexedAdapter:
         def __init__(self):
-            self.chapterUrls = [
+            self.chapterInfos = [
                 {"url": "https://example.com/chapter/1"},
                 {"url": "https://example.com/chapter/3"},
             ]
@@ -112,10 +113,10 @@ def test_realign_adapter_chapter_index_after_historical_insert():
         def normalize_chapterurl(self, url):
             chapter_id = url.rsplit("/", 1)[-1]
             index = self.chapterURLIndex.get(chapter_id)
-            return self.chapterUrls[index]["url"] if index is not None else url
+            return self.chapterInfos[index]["url"] if index is not None else url
 
     adapter = IndexedAdapter()
-    remote = list(adapter.chapterUrls)
+    remote = list(adapter.chapterInfos)
     merged = [
         remote[0],
         {"url": "https://example.com/chapter/2"},

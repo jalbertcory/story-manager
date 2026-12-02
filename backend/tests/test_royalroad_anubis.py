@@ -9,7 +9,8 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 import requests
 from argon2.low_level import Type, hash_secret_raw
-from fanficfare import cli
+from fanficfare import adapters, cli
+from fanficfare.configurable import Configuration
 from fanficfare.epubutils import get_update_data
 
 from backend.app.services import royalroad_anubis as anubis, web_novel
@@ -61,6 +62,7 @@ def story_html(chapters):
             "title": f"Chapter {chapter}",
             "date": "2026-10-28T12:00:00",
             "isUnlocked": True,
+            "subscriptionTiers": None,
             "url": f"/fiction/123/test/chapter/{chapter}/chapter-{chapter}",
         }
         for chapter in chapters
@@ -279,25 +281,16 @@ def test_cloudflare_non_get_never_replayed(server):
 
 @pytest.mark.parametrize("classes", ["hidden-content", "description-content", ""])
 def test_legacy_description_markup_compatibility(classes):
-    request = requests.Request("GET", STORY).prepare()
+    adapter = adapters.getAdapter(Configuration(["www.royalroad.com"], "epub"), STORY)
     html = (
-        '<meta property="books:author" content="Author"><table id="chapters"></table>'
+        '<div class="row fic-header"><h1>Test story</h1></div>'
+        '<div class="mt-card-social"><a href="/profile/1">Author</a></div>'
+        '<meta property="books:author" content="Author"><meta property="books:rating:value" content="5">'
+        '<table id="chapters"><tbody><tr><td>Chapter 1</td></tr></tbody></table>'
         f'<div class="description"><div class="{classes}"><p>Story résumé.</p></div></div>'
     )
-    response = response_for(request, html)
-    result = anubis._legacy_description_compatibility(response)
-    from bs4 import BeautifulSoup
-
-    description = BeautifulSoup(result.content, "html.parser").select_one("div.description div.hidden-content")
-    assert description.get_text() == "Story résumé."
-    if classes == "hidden-content":
-        assert result.content == html.encode()
-
-
-def test_description_compatibility_does_not_change_chapter_prose():
-    request = requests.Request("GET", STORY + "/chapter/1").prepare()
-    html = '<meta property="books:author" content="Author"><div class="description"><div>Prose</div></div>'
-    assert anubis._legacy_description_compatibility(response_for(request, html)).content == html.encode()
+    adapter.extractChapterUrlsAndMetadataLegacy(STORY, html, adapter.make_soup(html))
+    assert "Story résumé." in adapter.story.getMetadata("description")
 
 
 @pytest.mark.parametrize("failure", ["unknown", "reject", "timeout"])
