@@ -84,6 +84,7 @@ export default function LibraryWorkspace({
     "title",
     "author",
     "word_count",
+    "created_at",
     "updated_at",
     ...(series ? ["series_index" as const] : []),
   ];
@@ -209,12 +210,20 @@ export default function LibraryWorkspace({
     onNavigate(libraryPath({ ...current, ...next }));
   const openBook: OpenBook = (book) => onEdit(book, libraryPath(current));
   const filtered = Boolean(source || query || genre || audiobook || review);
+  const recentlyAdded =
+    !grouped &&
+    series == null &&
+    universe == null &&
+    sort === "created_at" &&
+    order === "desc";
   const title =
     series != null
       ? series || "Standalone books"
       : universe != null
         ? universeName
-        : "Library";
+        : recentlyAdded
+          ? "Recently added"
+          : "Library";
   return (
     <section className="library-workspace">
       {(series != null || universe != null) && (
@@ -263,6 +272,23 @@ export default function LibraryWorkspace({
           Add books
         </a>
       </div>
+      {series == null && universe == null && (
+        <nav className="segmented-nav" aria-label="Library views">
+          <a href="/" aria-current={recentlyAdded ? undefined : "page"}>
+            Browse library
+          </a>
+          <a
+            href={libraryPath({
+              group: "none",
+              sort: "created_at",
+              order: "desc",
+            })}
+            aria-current={recentlyAdded ? "page" : undefined}
+          >
+            Recently added
+          </a>
+        </nav>
+      )}
       {series == null && universe == null && recentUpdates.size > 0 && (
         <p className="hint library-updates-hint">
           {recentUpdates.size}{" "}
@@ -430,11 +456,16 @@ export default function LibraryWorkspace({
                     <QuickEditButton book={book} />
                   )
                 }
-                subtitle={
+                subtitle={[
+                  sort === "created_at" && book.created_at
+                    ? `Added ${new Date(book.created_at).toLocaleDateString()}`
+                    : null,
                   book.series
                     ? `${book.series}${book.series_index != null ? ` · Book ${book.series_index}` : ""}`
-                    : null
-                }
+                    : null,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
               />
             ))}
             {!items.length && !active.error && (

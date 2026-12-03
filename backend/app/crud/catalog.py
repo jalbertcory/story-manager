@@ -9,7 +9,7 @@ from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy.sql.selectable import TableValuedAlias, Select
 
 from .. import models
-from ..catalog_pagination import CursorValue, seek_condition
+from ..catalog_pagination import UNKNOWN_ADDED_AT, CursorValue, seek_condition
 from .series import _series_order_columns
 
 
@@ -104,6 +104,7 @@ def _catalog_book_sort_expressions(sort_by: str) -> tuple[SQLColumnExpression[An
         "series_index": func.coalesce(models.Book.series_index, 10000),
         "author": func.lower(func.coalesce(models.Book.author, "")),
         "word_count": func.coalesce(models.Book.current_word_count, -1),
+        "created_at": func.coalesce(models.Book.created_at, UNKNOWN_ADDED_AT),
         "updated_at": func.coalesce(models.Book.updated_at, models.Book.created_at),
         "audiobook_enabled": case((catalog_has_audiobook_expression(), 1), else_=0),
     }.get(sort_by, func.lower(func.coalesce(models.Book.title, "")))
@@ -133,6 +134,7 @@ def _catalog_series_sort_expressions(sort_by: str) -> tuple[SQLColumnExpression[
     primary = {
         "author": func.min(func.lower(func.coalesce(models.Book.author, ""))),
         "word_count": func.sum(func.coalesce(models.Book.current_word_count, 0)),
+        "created_at": func.coalesce(func.max(models.Book.created_at), UNKNOWN_ADDED_AT),
         "updated_at": func.max(func.coalesce(models.Book.updated_at, models.Book.created_at)),
         "audiobook_enabled": func.max(case((catalog_has_audiobook_expression(), 1), else_=0)),
     }.get(sort_by, func.lower(models.Book.series))

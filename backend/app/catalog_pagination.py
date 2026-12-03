@@ -3,7 +3,7 @@
 import base64
 import hashlib
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -13,6 +13,10 @@ from sqlalchemy import and_, or_
 from sqlalchemy.sql.elements import ColumnElement, SQLColumnExpression
 
 CursorValue = str | int | float | Decimal | datetime | None
+
+
+# Legacy books can lack a creation date. Give them a stable place in date-sorted pages.
+UNKNOWN_ADDED_AT = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
 def cursor_signature(params: Mapping[str, object]) -> str:
@@ -71,7 +75,7 @@ def decode_cursor(cursor: str, *, signature: str, sort_by: str) -> tuple[int, li
             if not series_index.is_finite():
                 raise ValueError
             position[0] = series_index
-        if sort_by == "updated_at":
+        if sort_by in {"created_at", "updated_at"}:
             timestamp = position[0]
             if not isinstance(timestamp, str):
                 raise ValueError

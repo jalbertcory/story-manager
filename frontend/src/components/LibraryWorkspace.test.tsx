@@ -50,6 +50,7 @@ const catalogBook = (
   source_url: null,
   universe_id: null,
   universe_name: null,
+  created_at: null,
   updated_at: null,
   user_genre_tags: null,
   ...overrides,
@@ -441,5 +442,52 @@ it("keeps standalone books grouped when not searching", async () => {
   ).toBeInTheDocument();
   expect(
     fetch.mock.calls.some(([url]) => url.startsWith("/api/books/catalog")),
+  ).toBe(false);
+});
+
+it("opens recently added as a flat catalog with series and standalone titles", async () => {
+  const fetch = stubFetch((url) => {
+    if (url.startsWith("/api/books/catalog"))
+      return response(
+        page([
+          catalogBook({
+            id: 1,
+            title: "Standalone",
+            created_at: "2026-12-02T12:00:00Z",
+          }),
+          missing,
+        ]),
+      );
+    return response([]);
+  });
+  const view = (search: string) => (
+    <LibraryWorkspace
+      search={search}
+      hash=""
+      onEdit={vi.fn()}
+      onNavigate={vi.fn()}
+    />
+  );
+  const { rerender } = renderWithClient(view(""));
+  const shortcut = screen.getByRole("link", { name: "Recently added" });
+  const search = new URL(shortcut.getAttribute("href")!, "http://localhost")
+    .search;
+  fetch.mockClear();
+  rerender(view(search));
+  expect(
+    await screen.findByRole("link", { name: /Standalone.*Added/ }),
+  ).toBeInTheDocument();
+  expect(
+    screen.getByRole("link", { name: /Artemis Fowl Eoin Colfer/ }),
+  ).toBeInTheDocument();
+  const catalogUrl = fetch.mock.calls.find(([url]) =>
+    url.startsWith("/api/books/catalog"),
+  )?.[0];
+  const params = new URL(catalogUrl!, "http://localhost").searchParams;
+  expect(params.get("view")).toBe("all");
+  expect(params.get("sort_by")).toBe("created_at");
+  expect(params.get("sort_order")).toBe("desc");
+  expect(
+    fetch.mock.calls.some(([url]) => url.startsWith("/api/library/groups")),
   ).toBe(false);
 });

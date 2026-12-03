@@ -1088,3 +1088,44 @@ async def test_book_update_history_uses_growth_logs(db_session):
     assert payload["summary"]["total_words_added"] == 14000
     assert payload["summary"]["average_days_between_updates"] == 7
     assert payload["summary"]["predicted_next_update_at"].startswith("2026-01-29")
+
+
+@pytest.mark.asyncio
+async def test_recently_added_books_page_by_creation_date_across_series_and_standalones(db_session):
+    async with AsyncTestingSessionLocal() as session:
+        for title, day, series in [
+            ("Older edited book", 1, None),
+            ("Standalone", 3, None),
+            ("Series book", 2, "Saga"),
+            ("Same day", 2, None),
+            ("Legacy A", None, None),
+            ("Legacy B", None, None),
+        ]:
+            book = await crud.create_book(
+                session,
+                schemas.BookCreate(
+                    title=title,
+                    author="Writer",
+                    series=series,
+                    source_type=models.SourceType.epub,
+                    immutable_path=f"{title}.epub",
+                ),
+            )
+            book.created_at = datetime(2026, 1, day, tzinfo=timezone.utc) if day else None
+            book.updated_at = datetime(2026, 2, 1 if day != 1 else 20, tzinfo=timezone.utc)
+            await session.commit()
+
+    params = {"view": "all", "sort_by": "created_at", "sort_order": "desc", "limit": 1}
+    titles = []
+    for _ in range(6):
+        response = client.get("/api/books/catalog", params=params)
+        assert response.status_code == 200
+        page = response.json()
+        (entry,) = page["items"]
+        titles.append(entry["title"])
+        assert bool(entry["created_at"]) == (not entry["title"].startswith("Legacy"))
+        if not page["next_cursor"]:
+            break
+        params["cursor"] = page["next_cursor"]
+    assert page["next_cursor"] is None
+    assert titles == ["Standalone", "Same day", "Series book", "Older edited book", "Legacy A", "Legacy B"]

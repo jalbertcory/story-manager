@@ -1,5 +1,6 @@
 """Watch macOS USB attachments and run one import for each Kindle connection."""
 
+import subprocess
 import time
 
 from kindle_import import main as import_books
@@ -29,11 +30,24 @@ def watch(detect, run_import, sleep=time.sleep, clock=time.monotonic):
         sleep(POLL_SECONDS)
 
 
+def notify_imported(titles):
+    message = titles[0] if len(titles) == 1 else f"{len(titles)} books imported, including {titles[0]}"
+    script = 'on run argv\n display notification (item 1 of argv) with title "Kindle import complete"\nend run'
+    try:
+        subprocess.run(["/usr/bin/osascript", "-e", script, "--", message], check=True, timeout=10)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"Could not show import notification: {exc}", flush=True)
+
+
 def import_connected():
     print(time.strftime("%Y-%m-%d %H:%M:%S — Kindle connected, checking exports."), flush=True)
     # The process requesting local-network access must survive a denied first
     # connection so macOS can present the permission prompt (Apple TN3179).
-    return import_books(["--attached"])
+    titles = []
+    result = import_books(["--attached"], on_imported=titles.append)
+    if titles:
+        notify_imported(titles)
+    return result
 
 
 if __name__ == "__main__":

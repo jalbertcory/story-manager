@@ -7,7 +7,7 @@ from typing import Literal
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .. import crud, models, schemas
-from ..catalog_pagination import CursorValue, cursor_signature, decode_cursor, encode_cursor
+from ..catalog_pagination import UNKNOWN_ADDED_AT, CursorValue, cursor_signature, decode_cursor, encode_cursor
 
 AI_GENERATED: Literal["ai_generated"] = "ai_generated"
 HUMAN_NARRATED: Literal["human_narrated"] = "human_narrated"
@@ -63,6 +63,7 @@ def _book_position(
         "series_index": book.series_index if book.series_index is not None else 10000,
         "author": (book.author or "").lower(),
         "word_count": book.current_word_count if book.current_word_count is not None else -1,
+        "created_at": book.created_at or UNKNOWN_ADDED_AT,
         "updated_at": book.updated_at or book.created_at,
         "audiobook_enabled": int(book.audiobook_enabled or book.id in human_audiobook_book_ids),
     }.get(sort_by, (book.title or "").lower())

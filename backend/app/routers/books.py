@@ -130,7 +130,9 @@ async def get_book_catalog(
     review: Optional[Literal["missing-series", "refreshing", "refresh-error"]] = None,
     audiobook: Optional[Literal["available", "none", "playable", "unplayable"]] = None,
     genre: Optional[str] = None,
-    sort_by: Literal["title", "author", "word_count", "updated_at", "audiobook_enabled", "series_index"] = "title",
+    sort_by: Literal[
+        "title", "author", "word_count", "created_at", "updated_at", "audiobook_enabled", "series_index"
+    ] = "title",
     sort_order: Literal["asc", "desc"] = "asc",
     limit: int = Query(default=30, ge=1, le=100),
     cursor: Optional[str] = None,

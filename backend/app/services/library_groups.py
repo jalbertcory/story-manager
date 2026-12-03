@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 from .. import models
 from ..crud.catalog import CatalogFacets, build_catalog_filter_conditions, get_catalog_facets, get_catalog_snapshot_max_id
-from ..catalog_pagination import cursor_signature, decode_cursor, encode_cursor, seek_condition
+from ..catalog_pagination import UNKNOWN_ADDED_AT, cursor_signature, decode_cursor, encode_cursor, seek_condition
 
 
 class LibraryGroup(TypedDict):
@@ -73,6 +73,7 @@ async def library_groups(
             func.min(models.Universe.id).label("universe_id"),
             func.sum(func.coalesce(models.Book.current_word_count, 0)).label("word_count"),
             func.max(func.coalesce(models.Book.updated_at, models.Book.created_at)).label("updated_at"),
+            func.coalesce(func.max(models.Book.created_at), UNKNOWN_ADDED_AT).label("created_at"),
             func.min(models.Book.id).label("first_id"),
         )
         .select_from(models.Book)
@@ -86,6 +87,7 @@ async def library_groups(
     primary = {
         "author": func.lower(func.coalesce(aggregate.c.author, "")),
         "word_count": aggregate.c.word_count,
+        "created_at": aggregate.c.created_at,
         "updated_at": aggregate.c.updated_at,
     }.get(sort_by, name)
     expressions = (primary, name, aggregate.c.first_id)

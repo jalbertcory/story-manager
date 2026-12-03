@@ -129,6 +129,7 @@ export default function LibraryToolbar({
           ["title", "Title"],
           ["author", "Author"],
           ["word_count", "Word count"],
+          ["created_at", "Date added"],
           ["updated_at", "Last updated"],
         ])}
         {select("Order", "order", [

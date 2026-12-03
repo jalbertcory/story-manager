@@ -26,6 +26,7 @@ const catalogBook = (
   source_url: null,
   universe_id: null,
   universe_name: null,
+  created_at: null,
   updated_at: null,
   user_genre_tags: null,
   ...overrides,

@@ -14,6 +14,8 @@ Connect a Kindle by USB while signed in to your Mac. Within about 15 seconds, th
 Connect one Kindle at a time with a data-capable cable and keep it connected until the transfer finishes. Supported exports are KFX-ZIP, KFX, AZW3, MOBI, and EPUB. The agent reads Paperwhite devices over MTP and also recognizes mounted Kindle drives with “Kindle” in the volume name. Reconnect after adding more exports. The importer remembers completed books and retries failures while the Kindle stays connected.
 
 - On the first connection, allow Python to access the local network if macOS asks. If the log reports “No route to host” while the servers are reachable, check Python under **System Settings → Privacy & Security → Local Network**. Leave the Kindle connected for the automatic retry.
+- If a passwordless Calibre server lists the library but returns HTTP 403 when adding a book, check **Preferences → Sharing over the net → Advanced** in Calibre. Its trusted IPs setting must include the Mac's current address as seen in Calibre's access log. Apply the change and restart the Content server. A DHCP reservation can keep the Mac's address stable.
+- After a scan imports new books, the Mac shows one notification with the title or batch count. Reconnecting with only previously imported books stays quiet. If macOS asks for notification permission, choose Allow.
 - Follow activity with `tail -f "$HOME/Library/Application Support/Kindle Story Import/import.log"`.
 - To check the connection and server setup manually, run `/usr/bin/python3 kindle_import.py --check`. Close other USB file-transfer apps if they have the Kindle open.
 - To import an exported folder manually, run `/usr/bin/python3 kindle_import.py "/path/to/dedrm"`.

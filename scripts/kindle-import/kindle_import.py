@@ -252,7 +252,7 @@ def fill_metadata(client, story, book_id, series, position, asin):
             raise ValueError(f"Story Manager book {book_id} did not retain its Kindle metadata.")
 
 
-def process(args, files):
+def process(args, files, on_imported=None):
     base = args.calibre.rstrip("/")
     story = args.story_manager.rstrip("/")
     client = opener(base, args.user, getattr(args, "password", None))
@@ -298,6 +298,8 @@ def process(args, files):
                     fill_metadata(story_client, story, *pending)
                     db.execute("DELETE FROM pending_series WHERE source=? AND digest=?", (source, digest))
                     db.commit()
+                    if on_imported:
+                        on_imported(path.stem)
                 row = db.execute("SELECT result FROM imports WHERE source=? AND digest=?", (source, digest)).fetchone()
                 if row:
                     print(f"{path.name} — previously completed")
@@ -320,6 +322,8 @@ def process(args, files):
                     fill_metadata(story_client, story, story_id, series, position, asin)
                     db.execute("DELETE FROM pending_series WHERE source=? AND digest=?", (source, digest))
                 db.commit()
+                if story_id and on_imported:
+                    on_imported(metadata["title"])
                 print(f"  {metadata['title']} — {result}")
             except HTTPError as exc:
                 if exc.code in (401, 403):
@@ -371,7 +375,7 @@ def load_settings(path):
     return settings
 
 
-def main(argv=None):
+def main(argv=None, *, on_imported=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path, nargs="?", help="export folder; default: mounted Kindle dedrm")
     parser.add_argument("--attached", action="store_true", help="scan Kindle-named drives or the connected MTP Kindle")
@@ -422,10 +426,18 @@ def main(argv=None):
             if not files and not args.check:
                 return 0
             try:
-                return process(args, files)
+                return process(args, files, on_imported)
             except HTTPError as exc:
                 if exc.code not in (401, 403) or not exc.url.startswith(args.calibre.rstrip("/") + "/"):
                     raise
+                if exc.code == 403 and not args.user:
+                    print(
+                        "Calibre rejected the anonymous request (HTTP 403). For a passwordless Content server, "
+                        "check that its trusted IPs include this Mac's current address as seen in the server access log.",
+                        file=sys.stderr,
+                    )
+                    if args.check or not sys.stdin.isatty():
+                        return 1
                 if args.user or args.check or not sys.stdin.isatty():
                     raise ValueError(
                         "Calibre denied access. Use a Content server account with "
@@ -434,7 +446,7 @@ def main(argv=None):
                 args.user = input("Calibre needs a writable Content server login. Username: ").strip()
                 if not args.user:
                     return 1
-                return process(args, files)
+                return process(args, files, on_imported)
     except (
         OSError,
         URLError,

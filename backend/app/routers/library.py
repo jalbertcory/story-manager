@@ -33,7 +33,7 @@ async def groups(
     genre: str | None = None,
     audiobook: Literal["available", "none", "playable", "unplayable"] | None = None,
     review: Literal["missing-series", "refreshing", "refresh-error"] | None = None,
-    sort_by: Literal["title", "author", "word_count", "updated_at"] = "title",
+    sort_by: Literal["title", "author", "word_count", "created_at", "updated_at"] = "title",
     sort_order: Literal["asc", "desc"] = "asc",
     limit: int | None = Query(default=None, ge=1, le=100),
     cursor: str | None = None,

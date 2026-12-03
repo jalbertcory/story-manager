@@ -35,6 +35,7 @@ const catalogBook = (
   effective_genre_tags: null,
   series_user_genre_tags: null,
   effective_series_genre_tags: null,
+  created_at: null,
   updated_at: null,
   ...overrides,
 });

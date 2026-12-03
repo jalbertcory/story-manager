@@ -128,6 +128,7 @@ class BookCatalogEntry(BaseModel):
     source_url: Optional[str] = None
     cover_path: Optional[str] = None
     current_word_count: Optional[int] = None
+    created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
     download_status: Optional[str] = None
     refresh_status: Optional[str] = None

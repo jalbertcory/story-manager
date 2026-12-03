@@ -3695,6 +3695,8 @@ export interface components {
             author: string;
             /** Cover Path */
             cover_path: string | null;
+            /** Created At */
+            created_at: string | null;
             /** Current Word Count */
             current_word_count: number | null;
             /** Download Status */
@@ -8757,7 +8759,7 @@ export interface operations {
                 q?: string | null;
                 review?: ("missing-series" | "refreshing" | "refresh-error") | null;
                 series?: string | null;
-                sort_by?: "title" | "author" | "word_count" | "updated_at" | "audiobook_enabled" | "series_index";
+                sort_by?: "title" | "author" | "word_count" | "created_at" | "updated_at" | "audiobook_enabled" | "series_index";
                 sort_order?: "asc" | "desc";
                 source?: ("web" | "epub" | "audiobook") | null;
                 universe?: number | null;
@@ -9742,7 +9744,7 @@ export interface operations {
                 limit?: number | null;
                 q?: string;
                 review?: ("missing-series" | "refreshing" | "refresh-error") | null;
-                sort_by?: "title" | "author" | "word_count" | "updated_at";
+                sort_by?: "title" | "author" | "word_count" | "created_at" | "updated_at";
                 sort_order?: "asc" | "desc";
                 source?: ("web" | "epub" | "audiobook") | null;
                 universe?: number | null;
