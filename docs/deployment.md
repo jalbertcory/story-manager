@@ -193,6 +193,9 @@ Story Manager loads configs in this order:
 2. Optional mounted `config/fanficfare/personal.ini`
 
 Later FanFicFare configs override earlier values. To use a different path, set `FFF_USER_CONFIG_PATH`.
+Settings under a site section apply only to that site. For example, FlareSolverr settings under
+`[www.scribblehub.com]` do not enable it for Royal Road.
+Updating the application image does not create or modify your mounted `personal.ini`.
 
 Royal Road downloads and updates automatically handle Anubis proof-of-work challenges through direct requests.
 For Royal Road jobs, Story Manager uses direct requests first and disables NSAPA, browser-cache, and CloudScraper fetchers.
@@ -209,6 +212,9 @@ flaresolverr_proxy_port:8191
 ```
 
 Replace `flaresolverr` with the server address reachable from the Story Manager container.
+On Unraid's default bridge network, use the Unraid server's LAN address and published FlareSolverr port.
+`localhost` inside Story Manager points to Story Manager itself. Container names work only when both containers
+share a user-defined Docker network.
 Each blocked GET gets one browser request, with a maximum solve timeout of 60 seconds.
 The fallback validates the returned page and rejects errors, empty responses, redirects outside Royal Road, and unresolved challenges.
 It does not send login cookies to FlareSolverr or copy browser clearance cookies into direct requests.
@@ -219,7 +225,8 @@ Each challenged request gets one solve attempt and one retry, with a ten-second 
 Unsupported or rejected challenges fail the job and preserve the saved EPUB.
 Royal Road jobs also disable `continue_on_chapter_error` so errors cannot become chapter content.
 
-To check the workaround against Royal Road, run the opt-in smoke test:
+To check Royal Road downloads and updates with your application configuration, configure the Royal Road section
+above, then run the opt-in smoke test:
 
 ```bash
 RUN_ROYALROAD_LIVE_TEST=1 PYTHONPATH=. uv run --frozen --extra dev python -m pytest -m integration backend/tests/test_royalroad_anubis_live.py
@@ -227,8 +234,21 @@ RUN_ROYALROAD_LIVE_TEST=1 PYTHONPATH=. uv run --frozen --extra dev python -m pyt
 
 The test downloads three public chapter bodies into a temporary EPUB.
 It limits the chapter list to simulate one removed chapter and one new chapter, then verifies that the update preserves the saved text.
-It does not change your library.
-To test the Cloudflare fallback, also set `ROYALROAD_FLARESOLVERR_URL` to your FlareSolverr URL, such as `http://localhost:8191`.
+The test calls the same download and update entry point as the application and uses `get_fff_config_paths()`.
+It does not enable FlareSolverr or supply a proxy address on your behalf, so missing runtime settings fail the test.
+It only overrides the output directory, image and login settings, and request rate. It does not change your library.
+To test a different configuration file, set `FFF_USER_CONFIG_PATH` to that file's path.
+
+To reproduce an update with a real saved book and the same application configuration, run:
+
+```bash
+uv run --frozen python scripts/reproduce-royalroad-update.py "library/Author/immutable_book.epub"
+```
+
+Use the immutable FanFicFare EPUB, which retains chapter URL metadata. The command updates a fresh copy under
+`.run/royalroad/`, checks that every saved chapter's text survives after whitespace normalization, and verifies
+that the original file's SHA-256 hash is unchanged. It prints the copy's path and chapter counts for comparison.
+It does not update database records or the original library file.
 
 Remote cover downloads reject loopback, private, link-local, and otherwise non-public destinations. A trusted private-network deployment can opt in to private cover URLs with `STORY_MANAGER_ALLOW_PRIVATE_COVER_URLS=true`.
 
