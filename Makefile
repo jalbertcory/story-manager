@@ -23,7 +23,7 @@ help:
 	@echo "Story Manager commands:"
 	@echo "  make start            Start all missing local services"
 	@echo "  make services-status  Show local service health"
-	@echo "  make setup            Install project dependencies and Git hooks"
+	@echo "  make setup            Install project dependencies"
 	@echo "  make ensure-db        Create or start the local PostgreSQL container"
 	@echo "  make migrate          Run Alembic migrations"
 	@echo "  make run-api          Run the FastAPI backend"
@@ -59,10 +59,10 @@ services-status:
 setup:
 	uv sync --frozen --extra dev
 	cd frontend && npm ci
-	$(MAKE) install-hooks
 
 install-hooks:
 	git config --local core.hooksPath .githooks
+	git config --local storymanager.checkOnPush true
 
 setup-omnivoice:
 	uv sync --project services/omnivoice --python 3.13
@@ -191,7 +191,7 @@ audit-ui:
 
 audit-python:
 	@set -e; site_packages="$$($(UV_RUN) python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"; \
-	uvx pip-audit --path "$$site_packages"
+	uv tool run pip-audit --path "$$site_packages"
 
 typecheck:
 	$(UV_RUN) python -m mypy

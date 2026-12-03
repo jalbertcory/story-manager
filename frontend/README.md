@@ -31,6 +31,6 @@ The compile-only API contract fixture contains deliberate type errors verified b
 `tsc`, so it is excluded from type-aware lint. Generated API declarations are not
 linted; `npm run api:check` verifies they match the backend schema.
 
-Run `make pr-check` from the repository root before opening or updating a PR.
+Forgejo runs `make pr-check` on PRs targeting `main`. Run it from the repository root for local feedback.
 This includes clean-install validation, lint, both type checkers, API schema drift,
 and dependency audits. The frontend build also runs TypeScript first.

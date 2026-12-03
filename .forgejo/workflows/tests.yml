@@ -14,6 +14,10 @@ jobs:
           persist-credentials: false
       - name: Prepare isolated test tools
         run: |
+          # Configure packages during installation. The debconf pre-install pass can stall in the job container.
+          rm -f /etc/apt/apt.conf.d/70debconf
+          # Playwright also invokes apt when it installs Chromium's system dependencies.
+          echo 'Dpkg::Use-Pty "0";' > /etc/apt/apt.conf.d/99-story-manager-ci
           apt-get -qq update
           DEBIAN_FRONTEND=noninteractive apt-get -qy install --no-install-recommends postgresql-17 ffmpeg
           curl -fsSL --retry 3 https://github.com/astral-sh/uv/releases/download/0.13.10/uv-x86_64-unknown-linux-gnu.tar.gz -o /tmp/uv.tar.gz
@@ -23,6 +27,8 @@ jobs:
           npm --prefix frontend ci --no-audit --no-fund
       - name: Check dependencies, formatting, types, and API contracts
         run: make pr-check
+      - name: Audit Python dependencies
+        run: make audit-python
       - name: Test the backend, frontend, and GPU scheduler
         run: make test test-gpu-scheduler
       - name: Test migrations and PostgreSQL job locking

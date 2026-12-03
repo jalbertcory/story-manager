@@ -1,7 +1,7 @@
 name: E2E Tests
 
 # The full Playwright suite runs nightly, on demand, and on pull requests that
-# carry the `e2e` label. Every push still runs it locally through the pre-push hook.
+# carry the `e2e` label. Forgejo runs it on every PR targeting main.
 on:
   schedule:
     - cron: '17 7 * * *'

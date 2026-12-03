@@ -15,9 +15,7 @@ uv sync --frozen --extra dev
 
 cd frontend
 npm ci
-npx playwright install chromium
 cd ..
-make install-hooks
 ```
 
 Create a root `.env` file for the local database:
@@ -118,6 +116,12 @@ Use Alembic migrations for database changes. Do not put one-time schema or data 
 
 ## Tests
 
+Forgejo runs the full suite on PRs targeting `main` and on pushes to `main`.
+It checks lockfiles, lint, types, API contracts, and npm and Python dependencies.
+It runs backend and frontend unit tests, GPU scheduler tests, PostgreSQL migration
+and job-locking tests, and Playwright against the built web UI. Open a PR to get
+checks on a feature branch. Check the latest commit's result before merging.
+
 GitHub Actions runs these checks automatically:
 
 - **CI** (`ci.yml`), on every pull request and push to `main`: `make pr-check`, backend and frontend unit tests,
@@ -131,22 +135,17 @@ GitHub Actions runs these checks automatically:
 Dependabot opens weekly grouped updates for GitHub Actions, Docker base images, uv, and npm. Actions are pinned by
 commit SHA with the version in a trailing comment.
 
-Enable the versioned pre-push hook once in each existing clone:
+To run the full suite automatically before each push, opt in per clone:
 
 ```bash
 make install-hooks
 ```
 
-`make setup` also installs this hook. Installation sets this repository's
-`core.hooksPath` to `.githooks`; if you already use custom hooks, integrate them
-there before installing. Git does not activate hooks automatically on clone.
-
-Every push that updates a ref runs `make local-check`: `make pr-check`, Python
-dependency auditing, backend/frontend unit tests, GPU scheduler tests, PostgreSQL
-migration tests, and Playwright E2E tests. Any failure blocks the push. Commit or
-stash pending changes (including untracked files) first, and push only refs pointing
-at the checked-out commit so the hook tests the code being pushed. Deletion-only
-pushes skip validation.
+This sets the clone's `core.hooksPath` to `.githooks` and enables
+`storymanager.checkOnPush`. If you use custom hooks, integrate them before installing.
+When enabled, the hook requires a clean checkout, checks the commit being pushed,
+and blocks the push if `make local-check` fails. To turn it off again, run
+`git config --local storymanager.checkOnPush false`.
 
 The full suite requires the development dependencies, network access for audits,
 Docker running, and Playwright Chromium (`cd frontend && npx playwright install chromium`).
@@ -158,11 +157,7 @@ starts the servers against the test database. Run the suite directly at any time
 make local-check
 ```
 
-Hooks run on this machine and can be bypassed with Git's `--no-verify`; they do
-not produce GitHub status checks. CI covers most of the same ground on GitHub, but
-E2E only runs there nightly or with the `e2e` label, so keep the hook installed.
-
-Run the checks required before publishing a PR:
+For just the static checks and frontend dependency audits, run:
 
 ```bash
 make pr-check
@@ -172,7 +167,7 @@ This validates the frontend lockfile with a dry-run clean install, then runs Pyt
 formatting/linting, Python and frontend type checking, frontend linting, generated
 API contract drift checks, and frontend dependency audits. `make audit-python`
 audits the active project virtual environment's Python dependencies and is included
-in the full pre-push suite.
+in Forgejo CI and `make local-check`.
 
 Run Python type checking on its own:
 
@@ -218,7 +213,7 @@ Commit `frontend/src/api/schema.d.ts` with the backend changes. Generation impor
 FastAPI without running its lifespan, connecting to the database, or starting
 services. It excludes conditional SPA/static routes so local build artifacts do
 not affect the contract. Request defaults stay optional, while response schemas
-include serialized defaults and preserve nullability. The pre-push hook rejects stale generated
+include serialized defaults and preserve nullability. The CI contract check rejects stale generated
 contracts. Compile-time contract tests also prove wrong requests and response
 fields are rejected; existing JavaScript UI tests continue to run in Vitest.
 

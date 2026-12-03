@@ -7,26 +7,16 @@ This document provides instructions for agents working on this project.
 For the Jules AI Agent this project uses a local PostgreSQL installation for the database. The `setupJules.sh` script was already run and automatically installed and configured PostgreSQL.
 All other agents should use `make run-db` to run a pgsql container.
 
-## Required Pre-PR Check
+## Pull request checks
 
-Before creating a pull request or pushing an update to an existing pull request, run:
+Run focused tests while developing. Push the branch and open or update its PR.
+Before merging, verify that Forgejo's `Story Manager CI / tests` passed on the latest PR commit.
+Forgejo runs `make pr-check`, the Python dependency audit, backend and frontend unit tests,
+GPU scheduler tests, PostgreSQL migration and job-locking tests, and Playwright E2E tests
+on PRs targeting `main` and on pushes to `main`.
 
-```bash
-make pr-check
-```
-
-Do not publish the PR update until this command passes. The target covers formatting, unused-import, Python lint/type checks, frontend lint/type checks, API contract drift, and frontend dependency audits.
-
-GitHub Actions CI (`ci.yml`) runs `make pr-check`, unit tests, GPU scheduler tests, and
-(when migrations, models, or the processing-job queue code change) PostgreSQL migration
-tests on every PR and push to `main`.
-E2E runs nightly or on PRs labelled `e2e`, and the production image publishes only
-after CI passes on `main`. Run `make install-hooks` once
-per clone (also included in `make setup`). The pre-push hook requires a clean working
-tree and refs pointing at the checked-out commit, then runs `make local-check`,
-which includes `make pr-check`, Python dependency auditing, unit tests, GPU scheduler
-tests, PostgreSQL migration tests, and Playwright E2E tests. Docker and Playwright
-Chromium must be available. Do not bypass the hook to publish failing checks.
+Use `make local-check` to run the full suite on demand. Use `make install-hooks` to
+opt a clone into the full suite on every push.
 
 `make typecheck` runs mypy in strict mode across `backend/app` and production Python in `services`.
 Keep application modules included; fix types and nullable-value handling rather
@@ -69,8 +59,7 @@ tea pr list --repo jalbertcory/story-manager
 tea pr edit <index> --repo jalbertcory/story-manager --description-file <file>
 ```
 
-Every push runs the full pre-push hook (several minutes, needs Docker and Playwright Chromium; install the browser with
-`cd frontend && npx playwright install chromium` if E2E reports a missing executable). If `tea` has no login, ask the
+If `tea` has no login, ask the
 user to run `tea login add`; do not create access tokens yourself.
 
 ## Database Changes: Always Use Migrations

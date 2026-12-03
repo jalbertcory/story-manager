@@ -1,6 +1,11 @@
 #!/bin/sh
 set -eu
 
+# Older clones already point core.hooksPath here. Only run checks on opt-in.
+if [ "$(git config --local --bool --get storymanager.checkOnPush)" != true ]; then
+    exit 0
+fi
+
 cd "$(git rev-parse --show-toplevel)"
 
 # Deletions and pushes with nothing to update do not need validation.
