@@ -6,7 +6,13 @@ on:
     branches: [main]
 jobs:
   tests:
-    runs-on: story-manager-ci
+    runs-on: homelab-ci
+    # The frontend needs Node 24 and Debian Trixie provides PostgreSQL 17.
+    container:
+      image: docker.io/library/node:24-trixie@sha256:a9ccfa0a937cdfbe4d6ffe4ed62802b88bdb2fcaf3d4ab7ac300e6d3f006c70d
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 75
     steps:
       - uses: https://github.com/actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
