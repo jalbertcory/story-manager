@@ -2840,6 +2840,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/reader/books/{book_id}/recap": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Reader Story Recap */
+        get: operations["get_reader_story_recap_reader_books__book_id__recap_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/reader/books/all": {
         parameters: {
             query?: never;
@@ -5527,6 +5544,25 @@ export interface components {
             name: string;
             /** Total Words */
             total_words: number;
+        };
+        /**
+         * ReaderStoryRecap
+         * @description Saved predecessor-only recap for a reader-visible book.
+         */
+        ReaderStoryRecap: {
+            /** Book Id */
+            book_id: number;
+            /** Covered Books */
+            covered_books: components["schemas"]["StoryRecapBook"][];
+            /** Recap */
+            recap: string | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "ready" | "missing" | "stale" | "not_applicable";
+            /** Updated At */
+            updated_at: string | null;
         };
         /** RebuildImportedAudiobookPayload */
         RebuildImportedAudiobookPayload: {
@@ -11586,6 +11622,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ChapterResponse"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_reader_story_recap_reader_books__book_id__recap_get: {
+        parameters: {
+            query?: {
+                api_key?: string | null;
+            };
+            header?: never;
+            path: {
+                book_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReaderStoryRecap"];
                 };
             };
             /** @description Validation Error */

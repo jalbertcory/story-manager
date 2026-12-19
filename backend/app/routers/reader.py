@@ -32,7 +32,7 @@ from ..services.audiobook_publication import (
     stable_chapter_key,
     text_reader_path,
 )
-from ..services import audiobook_views
+from ..services import audiobook_views, story_recap
 from ..services.audiobook_views import AudiobookViewNotFoundError
 
 router = APIRouter(dependencies=[Depends(get_reader_api_key)])
@@ -434,6 +434,44 @@ async def get_reader_book(book_id: int, request: Request, db: AsyncSession = Dep
     book = await crud.get_reader_book(db, book_id)
     results = await _reader_books_response([book], request, db)
     return results[0]
+
+
+@router.get("/reader/books/{book_id}/recap", response_model=schemas.ReaderStoryRecap)
+async def get_reader_story_recap(book_id: int, db: AsyncSession = Depends(get_db)) -> schemas.ReaderStoryRecap:
+    book = await crud.get_reader_book(db, book_id)
+    state = await story_recap.recap_state(db, book, "story_so_far")
+    eligible = [item for item in state.covered_books if item.download_status is None]
+    saved = state.recap
+    if saved is None:
+        return schemas.ReaderStoryRecap(
+            book_id=book_id,
+            status="missing" if eligible else "not_applicable",
+            recap=None,
+            covered_books=[],
+            updated_at=None,
+        )
+    if (
+        state.stale
+        or not eligible
+        or len(eligible) != len(state.covered_books)
+        or saved.covered_book_ids != [item.id for item in eligible]
+        or not saved.recap.strip()
+    ):
+        return schemas.ReaderStoryRecap(book_id=book_id, status="stale", recap=None, covered_books=[], updated_at=None)
+    return schemas.ReaderStoryRecap(
+        book_id=book_id,
+        status="ready",
+        recap=saved.recap,
+        covered_books=[
+            schemas.StoryRecapBook(
+                id=item.id,
+                title=item.title or "Untitled",
+                series_index=float(item.series_index) if item.series_index is not None else None,
+            )
+            for item in eligible
+        ],
+        updated_at=saved.updated_at or saved.created_at,
+    )
 
 
 @router.get("/reader/updates", response_model=list[schemas.ReaderBook])

@@ -392,3 +392,86 @@ async def test_reader_opds_requires_auth_and_revoked_keys_fail(db_session):
 
     revoked = client.get("/reader/opds", auth=("reader", key["token"]))
     assert revoked.status_code == 401
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["ready", "reorder", "delete", "hide", "wrong_ids", "changed_text"])
+async def test_reader_story_so_far_validates_saved_coverage(db_session, change):
+    from datetime import datetime, timezone
+
+    from backend.app.services.story_recap import story_fingerprint
+
+    async with AsyncTestingSessionLocal() as session:
+        books = []
+        for index in range(1, 6):
+            book = models.Book(
+                title=f"Volume {index}",
+                author="Author",
+                series="Saga",
+                series_index=index,
+                current_path=f"{index}.epub",
+                immutable_path=f"original-{index}.epub",
+                source_type=models.SourceType.epub,
+            )
+            session.add(book)
+            books.append(book)
+        await session.flush()
+        first, second, third, fourth, fifth = books
+        ids = [book.id for book in books]
+        fifth_path = f"/reader/books/{fifth.id}/recap"
+        first_path = f"/reader/books/{first.id}/recap"
+        auth = ("reader", client.post("/api/reader-keys", json={"label": "Recap Reader"}).json()["token"])
+        await session.commit()
+        assert client.get(fifth_path).status_code == 401
+        assert client.get(fifth_path, auth=auth).json()["status"] == "missing"
+        assert client.get(first_path, auth=auth).json()["status"] == "not_applicable"
+        assert client.post(fifth_path, auth=auth, json={}).status_code == 405
+
+        coverage = [*ids[:4]] if change != "wrong_ids" else ids[1:]
+        session.add(
+            models.StoryRecap(
+                book_id=fifth.id,
+                kind="story_so_far",
+                recap="Earlier books only",
+                source_fingerprint=story_fingerprint(books[:4]),
+                covered_book_ids=coverage,
+            )
+        )
+        session.add(
+            models.StoryRecap(
+                book_id=fifth.id,
+                kind="book",
+                recap="Forbidden current-book ending",
+                source_fingerprint="not-read",
+                covered_book_ids=[fifth.id],
+            )
+        )
+        if change == "reorder":
+            fourth.series_index = 6
+        elif change == "delete":
+            third.deleted_at = datetime.now(timezone.utc)
+        elif change == "hide":
+            second.download_status = "pending"
+        elif change == "changed_text":
+            first.content_version += 1
+        await session.commit()
+
+        response = client.get(fifth_path, auth=auth)
+        assert response.status_code == 200
+        result = response.json()
+        assert result["book_id"] == ids[4]
+        assert "Forbidden" not in response.text
+        if change == "ready":
+            assert result["status"] == "ready"
+            assert result["recap"] == "Earlier books only"
+            assert [item["id"] for item in result["covered_books"]] == ids[:4]
+            assert result["updated_at"]
+        else:
+            assert result["status"] == "stale"
+            assert result["recap"] is None
+            assert result["covered_books"] == []
+            assert result["updated_at"] is None
+
+        fifth.download_status = "pending"
+        await session.commit()
+        assert client.get(fifth_path, auth=auth).status_code == 404

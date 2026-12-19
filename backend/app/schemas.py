@@ -376,6 +376,16 @@ class StoryRecapBook(BaseModel):
     series_index: Optional[float] = None
 
 
+class ReaderStoryRecap(BaseModel):
+    """Saved predecessor-only recap for a reader-visible book."""
+
+    book_id: int
+    status: Literal["ready", "missing", "stale", "not_applicable"]
+    recap: str | None
+    covered_books: list[StoryRecapBook]
+    updated_at: datetime | None
+
+
 class StoryRecapEntry(BaseModel):
     """One kind of recap for a book, written or not."""
 
