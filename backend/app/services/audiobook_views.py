@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
+from dataclasses import dataclass
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
@@ -278,6 +281,67 @@ def imported_track_audio_path(track: ImportedAudiobookTrack) -> Path:
     return full_path
 
 
+@dataclass(frozen=True)
+class _TimedSentence:
+    """One highlight: the element to mark and the span of the audio file it covers."""
+
+    chapter_id: int
+    html_element_id: str
+    clip_begin_ms: int
+    clip_end_ms: int
+
+
+async def _timed_sentences(track_ids: list[int], db: AsyncSession) -> dict[int, list[_TimedSentence]]:
+    result = await db.execute(
+        select(
+            ImportedAudiobookCue.track_id,
+            AudiobookSentence.chapter_id,
+            AudiobookSentence.html_element_id,
+            ImportedAudiobookCue.clip_begin_ms,
+            ImportedAudiobookCue.clip_end_ms,
+        )
+        .join(AudiobookSentence, AudiobookSentence.id == ImportedAudiobookCue.sentence_id)
+        .where(ImportedAudiobookCue.track_id.in_(track_ids))
+        .order_by(ImportedAudiobookCue.track_id, ImportedAudiobookCue.sequence_order, ImportedAudiobookCue.id)
+    )
+    sentences: dict[int, list[_TimedSentence]] = {}
+    for track_id, chapter_id, html_element_id, clip_begin_ms, clip_end_ms in result.all():
+        sentences.setdefault(track_id, []).append(_TimedSentence(chapter_id, html_element_id, clip_begin_ms, clip_end_ms))
+    return sentences
+
+
+async def _chapter_file_names(chapter_ids: set[int], db: AsyncSession) -> dict[int, str | None]:
+    result = await db.execute(
+        select(AudiobookChapter.id, AudiobookChapter.content_file_name).where(AudiobookChapter.id.in_(chapter_ids))
+    )
+    return {chapter_id: file_name for chapter_id, file_name in result.all()}
+
+
+def _track_smil(audio_url: str, sentences: list[_TimedSentence], chapter_file_names: dict[int, str | None]) -> str:
+    """Build the overlay document. The SMIL route and its digest must share this."""
+    root = ET.Element("smil", {"xmlns": "http://www.w3.org/ns/SMIL", "version": "3.0"})
+    body = ET.SubElement(root, "body")
+    seq = ET.SubElement(body, "seq")
+    for sentence in sentences:
+        file_name = chapter_file_names.get(sentence.chapter_id)
+        if not file_name:
+            raise AudiobookViewNotFoundError("Matched chapter has no EPUB content file")
+        chapter_text_href = file_name.replace("\\", "/").rsplit("/", 1)[-1]
+        par = ET.SubElement(seq, "par")
+        ET.SubElement(par, "text", {"src": f"{chapter_text_href}#{sentence.html_element_id}"})
+        ET.SubElement(
+            par,
+            "audio",
+            {
+                "src": audio_url,
+                "clipBegin": f"{sentence.clip_begin_ms / 1000:.3f}s",
+                "clipEnd": f"{sentence.clip_end_ms / 1000:.3f}s",
+            },
+        )
+    ET.indent(root, space="  ")
+    return '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="unicode")
+
+
 async def imported_track_smil(
     edition: ImportedAudiobook,
     track: ImportedAudiobookTrack,
@@ -293,42 +357,38 @@ async def imported_track_smil(
     await require_synchronized_text(edition, db)
     if track.matched_chapter_id is None:
         raise AudiobookViewNotFoundError("Track is not matched to book text")
-    primary_chapter = await db.get(AudiobookChapter, track.matched_chapter_id)
-    if primary_chapter is None:
+    if await db.get(AudiobookChapter, track.matched_chapter_id) is None:
         raise AudiobookViewNotFoundError("Matched chapter no longer exists")
     canonical_audio_track_id = await find_canonical_audio_track_id(track, db)
-    result = await db.execute(
-        select(ImportedAudiobookCue, AudiobookSentence)
-        .join(AudiobookSentence, AudiobookSentence.id == ImportedAudiobookCue.sentence_id)
-        .where(ImportedAudiobookCue.track_id == track.id)
-        .order_by(ImportedAudiobookCue.sequence_order)
+    sentences = (await _timed_sentences([track.id], db)).get(track.id, [])
+    file_names = await _chapter_file_names({sentence.chapter_id for sentence in sentences}, db)
+    return _track_smil(f"{audio_url_prefix}/{edition.id}/tracks/{canonical_audio_track_id}/audio", sentences, file_names)
+
+
+async def imported_track_smil_digests(audio_urls: dict[int, str], db: AsyncSession) -> dict[int, str]:
+    """SHA-256 of the overlay each track's SMIL route serves, keyed by track id.
+
+    A rematch can move sentence boundaries without changing the track id, its
+    URLs or the edition revision, so clients compare this to know when to
+    refresh a saved overlay. ``audio_urls`` maps each track to the audio URL
+    its overlay points at. Tracks whose overlay cannot be built are left out.
+    """
+    if not audio_urls:
+        return {}
+    sentences = await _timed_sentences(list(audio_urls), db)
+    file_names = await _chapter_file_names(
+        {sentence.chapter_id for track_sentences in sentences.values() for sentence in track_sentences}, db
     )
-    rows = result.all()
-    chapter_ids = {sentence.chapter_id for _cue, sentence in rows}
-    chapter_result = await db.execute(select(AudiobookChapter).where(AudiobookChapter.id.in_(chapter_ids)))
-    chapters = {chapter.id: chapter for chapter in chapter_result.scalars().all()}
-    root = ET.Element("smil", {"xmlns": "http://www.w3.org/ns/SMIL", "version": "3.0"})
-    body = ET.SubElement(root, "body")
-    seq = ET.SubElement(body, "seq")
-    for cue, sentence in rows:
-        sentence_chapter = chapters.get(sentence.chapter_id, primary_chapter)
-        if not sentence_chapter.content_file_name:
-            raise AudiobookViewNotFoundError("Matched chapter has no EPUB content file")
-        chapter_text_href = sentence_chapter.content_file_name.replace("\\", "/").rsplit("/", 1)[-1]
-        par = ET.SubElement(seq, "par")
-        ET.SubElement(
-            par,
-            "text",
-            {"src": f"{chapter_text_href}#{sentence.html_element_id}"},
-        )
-        ET.SubElement(
-            par,
-            "audio",
-            {
-                "src": f"{audio_url_prefix}/{edition.id}/tracks/{canonical_audio_track_id}/audio",
-                "clipBegin": f"{cue.clip_begin_ms / 1000:.3f}s",
-                "clipEnd": f"{cue.clip_end_ms / 1000:.3f}s",
-            },
-        )
-    ET.indent(root, space="  ")
-    return '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="unicode")
+
+    def build() -> dict[int, str]:
+        digests = {}
+        for track_id, audio_url in audio_urls.items():
+            try:
+                smil = _track_smil(audio_url, sentences.get(track_id, []), file_names)
+            except AudiobookViewNotFoundError:
+                continue
+            digests[track_id] = hashlib.sha256(smil.encode()).hexdigest()
+        return digests
+
+    # A long book has tens of thousands of sentences.
+    return await asyncio.to_thread(build)

@@ -54,6 +54,7 @@ const trackFixture = (id: number, overrides: Partial<Track> = {}): Track => ({
   audio_url: `${id}.mp3`,
   cues_url: `/api/imported-audiobooks/7/tracks/${id}/cues`,
   smil_url: null,
+  smil_sha256: null,
   media_type: "audio/mpeg",
   duration_ms: 1000,
   source_start_ms: 0,

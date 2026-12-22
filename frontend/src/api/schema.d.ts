@@ -4598,6 +4598,8 @@ export interface components {
             media_type: string;
             /** Sequence Order */
             sequence_order: number;
+            /** Smil Sha256 */
+            smil_sha256: string | null;
             /** Smil Url */
             smil_url: string | null;
             /** Source End Ms */

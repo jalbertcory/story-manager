@@ -508,28 +508,33 @@ async def get_reader_human_audiobooks(
         editions = await audiobook_views.list_imported_audiobook_responses(book_id, db)
     except AudiobookViewNotFoundError as exc:
         raise HTTPException(status_code=404, detail=exc.detail) from exc
+    ready = [edition for edition in editions if edition.status == "ready" and edition.tracks]
+    audio_urls = {
+        track.id: track.audio_url.replace("/api/imported-audiobooks/", "/reader/human-audiobooks/", 1)
+        for edition in ready
+        for track in edition.tracks
+    }
+    smil_digests = await audiobook_views.imported_track_smil_digests(
+        {track.id: audio_urls[track.id] for edition in ready for track in edition.tracks if track.smil_url}, db
+    )
     return [
         edition.model_copy(
             update={
                 "tracks": [
                     track.model_copy(
                         update={
-                            "audio_url": track.audio_url.replace(
-                                "/api/imported-audiobooks/",
-                                "/reader/human-audiobooks/",
-                                1,
-                            ),
+                            "audio_url": audio_urls[track.id],
                             "smil_url": (
                                 f"/reader/human-audiobooks/{edition.id}/tracks/{track.id}/smil" if track.smil_url else None
                             ),
+                            "smil_sha256": smil_digests.get(track.id),
                         }
                     )
                     for track in edition.tracks
                 ]
             }
         )
-        for edition in sorted(editions, key=lambda edition: edition.matching_error is not None)
-        if edition.status == "ready" and edition.tracks
+        for edition in sorted(ready, key=lambda edition: edition.matching_error is not None)
     ]
 
 

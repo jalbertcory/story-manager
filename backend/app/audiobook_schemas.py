@@ -317,6 +317,8 @@ class ImportedTrackResponse(BaseModel):
     audio_url: str
     cues_url: str
     smil_url: Optional[str] = None
+    # Digest of the document at smil_url. Only the reader listing fills it in.
+    smil_sha256: Optional[str] = None
 
 
 class ImportedAudiobookResponse(BaseModel):

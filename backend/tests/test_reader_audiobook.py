@@ -8,6 +8,7 @@ from pathlib import Path
 from zipfile import ZipFile
 
 import pytest
+from sqlalchemy import select
 from starlette.requests import Request
 
 from backend.app import models
@@ -263,6 +264,7 @@ async def test_reader_audiobook_capability_and_assets(
         assert imported_smil.status_code == 200
         assert f'src="{canonical_audio_url}"'.encode() in imported_smil.content
         assert b'src="chapter.xhtml#' in imported_smil.content
+        assert track["smil_sha256"] == hashlib.sha256(imported_smil.content).hexdigest()
     assert b'clipBegin="0.000s" clipEnd="1.250s"' in app_client.get(human[0]["tracks"][0]["smil_url"], auth=auth).content
     assert b'clipBegin="1.250s" clipEnd="2.500s"' in app_client.get(human[0]["tracks"][1]["smil_url"], auth=auth).content
     imported_audio = app_client.get(canonical_audio_url, auth=auth)
@@ -544,6 +546,19 @@ async def test_human_only_audiobook_exposes_cues_and_downloads_anchored_text(
     smil = app_client.get(editions[0]["tracks"][0]["smil_url"], auth=auth)
     assert smil.status_code == 200
     assert b'src="chapter.xhtml#sentence-1"' in smil.content
+
+    # A rematch can move a boundary and change nothing else the reader compares.
+    async with sqlite_sessionmaker() as db:
+        cue = (await db.scalars(select(models.ImportedAudiobookCue))).one()
+        cue.clip_end_ms = 1000
+        await db.commit()
+    rematched = app_client.get("/reader/books/841/human-audiobooks", auth=auth).json()
+    moved_smil = app_client.get(rematched[0]["tracks"][0]["smil_url"], auth=auth)
+    assert rematched[0]["tracks"][0]["smil_sha256"] == hashlib.sha256(moved_smil.content).hexdigest()
+    assert rematched[0]["tracks"][0]["smil_sha256"] != editions[0]["tracks"][0]["smil_sha256"]
+    for edition in (editions[0], rematched[0]):
+        del edition["tracks"][0]["smil_sha256"]
+    assert rematched == editions
 
     async with sqlite_sessionmaker() as db:
         book = await db.get(models.Book, 841)

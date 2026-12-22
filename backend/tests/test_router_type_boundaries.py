@@ -121,14 +121,13 @@ async def test_smil_rejects_cue_chapter_without_content_file(monkeypatch):
     chapter = models.AudiobookChapter(id=1, content_file_name=None)
     track = models.ImportedAudiobookTrack(id=1, matched_chapter_id=1)
     edition = models.ImportedAudiobook(id=1)
-    sentence = models.AudiobookSentence(chapter_id=1)
     monkeypatch.setattr(audiobook_imports, "_get_imported_track_or_404", AsyncMock(return_value=(edition, track)))
     monkeypatch.setattr(audiobook_views, "find_canonical_audio_track_id", AsyncMock(return_value=1))
     monkeypatch.setattr(audiobook_views, "require_synchronized_text", AsyncMock())
     rows = Mock()
-    rows.all.return_value = [(models.ImportedAudiobookCue(), sentence)]
+    rows.all.return_value = [(1, 1, "sentence-1", 0, 1250)]
     chapters = Mock()
-    chapters.scalars.return_value.all.return_value = [chapter]
+    chapters.all.return_value = [(1, None)]
     db = AsyncMock()
     db.get.return_value = chapter
     db.execute.side_effect = [rows, chapters]

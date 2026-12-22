@@ -135,6 +135,21 @@ Requirements:
 - SMIL text references resolve to stable fragment IDs in the text rendition;
   audio references resolve to the chapter audio response.
 
+## Human-narrated editions
+
+`GET /reader/books/{id}/human-audiobooks` lists each edition's tracks. Several
+tracks can match one EPUB chapter, and several can share one `audio_url`, so
+identify a recording by its track `id`.
+
+- A track plays `source_start_ms` to `source_start_ms + duration_ms` of the file
+  at `audio_url`. SMIL clip times are positions in that same file.
+- SMIL clips decide only what is highlighted. Audio before, between or after
+  them, such as a spoken introduction, still plays.
+- `smil_sha256` is the lowercase SHA-256 of the response body at `smil_url`. A
+  rematch can move sentence boundaries without changing the track `id`, its URLs
+  or the edition revision. When the digest differs from the saved one, download
+  the SMIL file again and keep the audio. It is null when there is no SMIL file.
+
 ## Durable data model and migration
 
 Use an Alembic migration with a complete downgrade and test it against
