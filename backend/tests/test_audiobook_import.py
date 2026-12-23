@@ -373,6 +373,173 @@ async def test_manual_track_rematch_rebuilds_cues(db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["exact", "different_subtitle", "other_number", "prose", "manual", "ambiguous", "named"])
+async def test_track_index_needs_matching_printed_chapter_and_section_headings(db, case):
+    book, chapter = await _seed_book_text(db)
+    chapter.title = "Chapter 1"
+    first, second = await db.scalars(select(AudiobookSentence).order_by(AudiobookSentence.sequence_order))
+    first.original_text = "Chapter Two" if case == "other_number" else "Chapter One"
+    second.original_text = "A brief interlude." if case == "prose" else "INTERLUDE"
+    db.add(AudiobookSentence(chapter_id=chapter.id, sequence_order=2, html_element_id="last", original_text="Story."))
+    edition = ImportedAudiobook(book_id=book.id, name="Reading", status="ready")
+    db.add(edition)
+    await db.flush()
+    track = ImportedAudiobookTrack(
+        imported_audiobook_id=edition.id,
+        sequence_order=1,
+        title="1. Epilogue" if case == "different_subtitle" else "1. Interlude",
+        match_method="manual" if case == "manual" else "automatic",
+        audio_file_path="source.m4b",
+        media_type="audio/mp4",
+        source_start_ms=0,
+        source_end_ms=150000,
+        duration_ms=150000,
+    )
+    db.add(track)
+    await db.commit()
+    chapters = [chapter]
+    if case in ("ambiguous", "named"):
+        chapters.append(AudiobookChapter(id=999, title="Interlude" if case == "named" else "Chapter One"))
+    count = await audiobook_import._finish_track_matches([track], chapters, db)
+    assert count == int(case == "exact")
+    assert track.matched_chapter_id == (chapter.id if case == "exact" else None)
+    assert len(list(await db.scalars(select(ImportedAudiobookCue)))) == count * 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "exact",
+        "opening",
+        "manual",
+        "marker_only",
+        "scene",
+        "no_quote",
+        "wrong_number",
+        "wrong_subtitle",
+        "chapter_label",
+        "another_track",
+        "another_page",
+        "occupied",
+        "wrong_order",
+        "missing_next",
+        "shared_page",
+    ],
+)
+async def test_part_quotation_needs_both_printed_headings_and_the_next_chapter(db, case):
+    book, prior = await _seed_book_text(db)
+    prior.title = "Prologue"
+    part = AudiobookChapter(book_id=book.id, chapter_number=2, title="Part I: The Sea")
+    chapter = AudiobookChapter(book_id=book.id, chapter_number=3, title="1: The Ferry")
+    if case == "shared_page":
+        part.logical_chapter_key = chapter.logical_chapter_key = "one-page"
+    edition = ImportedAudiobook(book_id=book.id, name="Reading", status="ready")
+    db.add_all([part, chapter, edition])
+    await db.flush()
+    lines = ["PART II" if case == "wrong_number" else "PART I", "THE SKY" if case == "wrong_subtitle" else "THE SEA"]
+    if case == "chapter_label":
+        part.title = "Part I: Chapter 9"
+        lines[1] = "CHAPTER 9"
+    if case != "no_quote":
+        lines.append("All the rivers run into the sea, yet the sea is not full." * (100 if case == "scene" else 1))
+    for index, line in enumerate(lines):
+        db.add(AudiobookSentence(chapter_id=part.id, sequence_order=index, html_element_id=str(index), original_text=line))
+
+    def track(order, title, target, duration=180_000):
+        return ImportedAudiobookTrack(
+            imported_audiobook_id=edition.id,
+            sequence_order=order,
+            title=title,
+            matched_chapter_id=target,
+            match_method="automatic",
+            audio_file_path="source.m4b",
+            media_type="audio/mp4",
+            source_start_ms=0,
+            source_end_ms=duration,
+            duration_ms=duration,
+        )
+
+    divider = track(2, "Part I", None, 3_000 if case == "marker_only" else 15_000)
+    if case == "manual":
+        divider.match_method = "manual"
+    previous = track(1, "Opening Credits", None) if case == "opening" else track(1, "Prologue", prior.id)
+    if case == "occupied":
+        previous.matched_chapter_id = part.id
+    tracks = [previous, divider, track(3, "1", None if case == "missing_next" else chapter.id)]
+    if case == "another_track":
+        tracks.append(track(4, "Part One", None))
+    db.add_all(tracks)
+    await db.commit()
+    chapters = [prior, part, chapter]
+    if case == "another_page":
+        chapters.append(AudiobookChapter(id=999, title="Part 1: Other"))
+    if case == "wrong_order":
+        chapters.insert(2, AudiobookChapter(id=999, title="Preface"))
+    await audiobook_import._finish_track_matches(tracks, chapters, db)
+    valid = case in {"exact", "opening"}
+    assert divider.matched_chapter_id == (part.id if valid else None)
+    cues = list(await db.scalars(select(ImportedAudiobookCue).where(ImportedAudiobookCue.track_id == divider.id)))
+    assert len(cues) == (len(lines) if valid else 0)
+    assert divider.match_method == ("manual" if case == "manual" else "automatic")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["subtitle", "other", "duplicate", "manual", "short", "reversed", "subsecond", "prose"])
+async def test_brief_heading_does_not_take_a_whole_scene_or_displace_a_prologue(db, case):
+    book, prior = await _seed_book_text(db)
+    marker = AudiobookChapter(book_id=book.id, title="Extra Scenes", chapter_number=2)
+    edition = ImportedAudiobook(book_id=book.id, name="Reading", status="ready")
+    db.add_all([marker, edition])
+    await db.flush()
+    texts = ["E", "XTRA", "S", "CENES"]
+    if case not in ("reversed", "subsecond"):
+        texts.extend(["The Lighthouse", "A boat sailed into the bay. " * 50])
+    if case == "duplicate":
+        texts.append("The Lighthouse")
+    for index, text in enumerate(texts):
+        db.add(AudiobookSentence(chapter_id=marker.id, sequence_order=index, html_element_id=f"t-{index}", original_text=text))
+    tracks = []
+    for index, (title, duration) in enumerate(
+        [
+            ("Extra Scenes", 150 if case in ("subsecond", "prose") else 4000),
+            ("Other" if case == "other" else "The Lighthouse", 1000 if case == "short" else 130000),
+        ]
+    ):
+        track = ImportedAudiobookTrack(
+            imported_audiobook_id=edition.id,
+            sequence_order=index,
+            title=title,
+            matched_chapter_id=marker.id if not index else (prior.id if case in ("reversed", "prose") else None),
+            match_method="manual" if case == "manual" and index else "automatic",
+            audio_file_path="source.m4b",
+            media_type="audio/mp4",
+            source_start_ms=0,
+            source_end_ms=duration,
+            duration_ms=duration,
+        )
+        tracks.append(track)
+        db.add(track)
+    await db.commit()
+    for track in tracks:
+        await audiobook_import.rebuild_estimated_cues(track, db)
+    count = await audiobook_import._finish_track_matches(tracks, [prior, marker], db)
+    cue_tracks = list(await db.scalars(select(ImportedAudiobookCue.track_id)))
+    assert count == sum(t.matched_chapter_id is not None for t in tracks)
+    if case == "subtitle":
+        assert [track.matched_chapter_id for track in tracks] == [None, marker.id]
+        assert cue_tracks == [tracks[1].id] * len(texts)
+    elif case in ("reversed", "subsecond"):
+        assert tracks[0].matched_chapter_id is None
+        assert tracks[0].id not in cue_tracks
+        assert tracks[1].matched_chapter_id == (prior.id if case == "reversed" else None)
+    else:
+        assert tracks[0].matched_chapter_id == marker.id
+        assert cue_tracks.count(tracks[0].id) == len(texts)
+        assert tracks[1].matched_chapter_id != marker.id
+
+
+@pytest.mark.asyncio
 async def test_human_audiobook_rebuild_preserves_valid_match_and_marks_pipeline_current(db, monkeypatch):
     book, chapter = await _seed_book_text(db)
     reingested = []
@@ -564,6 +731,38 @@ def test_libation_backup_groups_supports_audible_and_isbn_folders():
         ("A Court of Mist and Fury", "B01DYO4QRQ", 2),
         ("A Court of Silver Flames", "1980085722", 1),
     ]
+
+
+@pytest.mark.asyncio
+async def test_libation_filename_distinguishes_volumes_and_prevents_wrong_series_matches(db):
+    from backend.app.services.libation_matching import preview_libation_backup
+
+    serial = Book(title="The Orchard", series="The Orchard", series_index=6)
+    volume = Book(title="The Orchard: A Novel", series="The Orchard", series_index=1)
+    same_title = Book(title="The Lighthouse (Harbor, Book 5)", series="Harbor", series_index=5)
+    different_order = Book(title="The River", series="Vale", series_index=3)
+    identified = Book(title="The Gate", series="Gate", metadata_remote_ids={"asin": "B055555555"})
+    db.add_all([serial, volume, same_title, different_order, identified])
+    await db.commit()
+
+    preview = await preview_libation_backup(
+        [
+            "The Orchard [B011111111]/The Orchard_ A Novel_ The Orchard, Book 1 [B011111111].m4b",
+            "The Lighthouse [B022222222]/The Lighthouse_ Mountains, Book 8 [B022222222].m4b",
+            "The River [B033333333]/The River_ The Vale Trilogy, Book 2 [B033333333].m4b",
+            "The Gate [B055555555]/The Gate_ Another Series, Book 1 [B055555555].m4b",
+        ],
+        db,
+    )
+    by_asin = {group.product_id: group for group in preview.groups}
+    assert by_asin["B011111111"].book_id == volume.id
+    assert by_asin["B022222222"].status == "ambiguous"
+    assert by_asin["B022222222"].book_id is None
+    assert [item.book_id for item in by_asin["B022222222"].candidates] == [same_title.id]
+    assert "different series" in by_asin["B022222222"].detail
+    assert by_asin["B033333333"].book_id == different_order.id
+    assert by_asin["B055555555"].book_id == identified.id
+    assert by_asin["B055555555"].match_method == "identifier"
 
 
 @pytest.mark.asyncio
@@ -1095,6 +1294,33 @@ async def _book_id(sessionmaker, edition_id: int) -> int:
         edition = await db.get(ImportedAudiobook, edition_id)
         assert edition is not None
         return edition.book_id
+
+
+@pytest.mark.asyncio
+async def test_bulk_rematch_rechecks_review_status_and_skips_healthy_and_queued_editions(app_client, sqlite_sessionmaker):
+    async with sqlite_sessionmaker() as db:
+        ids = await _seed_bulk_editions(
+            db,
+            review={"match_review_reason": MATCH_REVIEW_PREFIX, "alignment_method": "transcribed"},
+            current={},
+            outdated={"pipeline_version": 0, "match_review_reason": MATCH_REVIEW_PREFIX},
+        )
+    request = {"action": "rematch", "edition_ids": [*ids.values(), ids["review"]]}
+    response = app_client.post("/api/imported-audiobooks/bulk-action", json=request)
+    assert response.status_code == 200
+    assert response.json() == {
+        "queued": [ids["review"]],
+        "skipped": [
+            {"edition_id": ids["current"], "reason": "Human audio"},
+            {"edition_id": ids["outdated"], "reason": "Needs rebuild"},
+        ],
+    }
+    assert app_client.post("/api/imported-audiobooks/bulk-action", json=request).json()["queued"] == []
+    async with sqlite_sessionmaker() as db:
+        (job,) = (await db.scalars(select(ProcessingJob))).all()
+        assert job.job_type == "rematch_imported_audiobook"
+        assert job.target_id == ids["review"]
+        assert job.payload == {"realign": True}
 
 
 @pytest.mark.asyncio

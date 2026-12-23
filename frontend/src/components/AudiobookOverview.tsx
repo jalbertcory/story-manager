@@ -65,10 +65,11 @@ async function queueEditionAction(
 // ``ids`` are human edition ids for an edition action, or book ids when
 // resuming AI narration.
 type BulkPlan = {
-  action: EditionJobAction | "resume_narration";
+  action: Schemas["AudiobookBulkActionRequest"]["action"] | "resume_narration";
   label: string;
   ids: number[];
   bookIds: Set<number>;
+  reviews?: { id: number; bookId: number; title: string; name: string }[];
 };
 
 // A state filter can be acted on in one go when every human edition shown in
@@ -102,19 +103,32 @@ function bulkPlanFor(books: OverviewBook[], filter: string): BulkPlan | null {
         source.state !== filter ||
         source.edition_id == null ||
         !next ||
-        !isEditionJobAction(next)
+        (next !== "review_matches" && !isEditionJobAction(next))
       ) {
         continue;
       }
-      if (plan && plan.action !== next) return null;
+      const action = next === "review_matches" ? "rematch" : next;
+      if (plan && plan.action !== action) return null;
       plan ??= {
-        action: next,
-        label: source.next_action_label ?? next,
+        action,
+        label:
+          action === "rematch"
+            ? "Rematch to book text"
+            : (source.next_action_label ?? next),
         ids: [],
         bookIds: new Set(),
       };
       plan.ids.push(source.edition_id);
       plan.bookIds.add(book.book_id);
+      if (action === "rematch") {
+        plan.reviews ??= [];
+        plan.reviews.push({
+          id: source.edition_id,
+          bookId: book.book_id,
+          title: book.title,
+          name: source.name,
+        });
+      }
     }
   }
   return plan && plan.ids.length > 1 ? plan : null;
@@ -182,6 +196,77 @@ function matchesFilter(book: OverviewBook, filter: string) {
   if (filter === ALL_FILTER) return true;
   if (filter === ATTENTION_FILTER) return book.needs_attention;
   return book.sources.some((source) => source.state === filter);
+}
+
+function RematchSelection({
+  plan,
+  disabled,
+  onChange,
+}: {
+  plan: BulkPlan;
+  disabled: boolean;
+  onChange: (plan: BulkPlan) => void;
+}) {
+  const reviews = plan.reviews ?? [];
+  const selected = new Set(plan.ids);
+  function select(ids: Set<number>) {
+    const editions = reviews.filter(({ id }) => ids.has(id));
+    onChange({
+      ...plan,
+      ids: editions.map(({ id }) => id),
+      bookIds: new Set(editions.map(({ bookId }) => bookId)),
+    });
+  }
+  return (
+    <>
+      <p>
+        Story Manager rereads each EPUB and keeps the audio and manual choices.
+        Only editions still in review will be queued.
+      </p>
+      <div className="rematch-selection">
+        <span aria-live="polite">
+          {selected.size} of {reviews.length} selected
+        </span>
+        <button
+          type="button"
+          className="btn-text"
+          disabled={disabled}
+          onClick={() =>
+            select(new Set(selected.size ? [] : reviews.map(({ id }) => id)))
+          }
+        >
+          {selected.size ? "Clear selection" : "Select all"}
+        </button>
+      </div>
+      <div
+        className="processing-book-options rematch-editions"
+        role="group"
+        aria-label="Editions to rematch"
+      >
+        {reviews.map(({ id, title, name }) => (
+          <label key={id}>
+            <input
+              type="checkbox"
+              checked={selected.has(id)}
+              disabled={disabled}
+              onChange={(event) => {
+                const ids = new Set(selected);
+                if (event.target.checked) ids.add(id);
+                else ids.delete(id);
+                select(ids);
+              }}
+            />
+            <span>
+              <strong>{title}</strong>
+              <small>
+                Edition {id} · {name}
+              </small>
+            </span>
+          </label>
+        ))}
+      </div>
+    </>
+  );
 }
 
 function SourceProgress({ source }: { source: OverviewSource }) {
@@ -491,17 +576,35 @@ function AudiobookOverview() {
       {pendingBulk && (
         <ConfirmActionDialog
           open
-          title={`${pendingBulk.label} for ${plural(pendingBulk.ids.length, "audiobook")}?`}
-          confirmLabel="Queue all"
+          title={
+            pendingBulk.reviews
+              ? "Rematch to book text?"
+              : `${pendingBulk.label} for ${plural(pendingBulk.ids.length, "audiobook")}?`
+          }
+          confirmLabel={
+            pendingBulk.reviews &&
+            pendingBulk.ids.length !== pendingBulk.reviews.length
+              ? "Queue selected"
+              : "Queue all"
+          }
+          confirmDisabled={!pendingBulk.ids.length}
           busyLabel="Queueing…"
           isPending={bulk.isPending}
           onCancel={() => setPendingBulk(null)}
           onConfirm={() => bulk.mutate(pendingBulk)}
         >
-          <p>
-            This queues one job for each audiobook shown. An audiobook whose
-            state changed since this page loaded is skipped.
-          </p>
+          {pendingBulk.reviews ? (
+            <RematchSelection
+              plan={pendingBulk}
+              disabled={bulk.isPending}
+              onChange={setPendingBulk}
+            />
+          ) : (
+            <p>
+              This queues one job for each audiobook shown. An audiobook whose
+              state changed since this page loaded is skipped.
+            </p>
+          )}
           {bulk.isError && (
             <p className="error" role="alert">
               {bulk.error.message}

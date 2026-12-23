@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from difflib import get_close_matches
+from pathlib import PurePosixPath
 from typing import Any
 
 from sqlalchemy import select
@@ -16,7 +17,8 @@ from ..audiobook_schemas import (
     LibationExistingAudioResponse,
 )
 from ..models import Book, ImportedAudiobook
-from .audiobook_import import libation_backup_groups
+from .audiobook_import import AUDIO_EXTENSIONS, LibationBackupGroup, libation_backup_groups
+from .audiobook_metadata import filename_metadata
 from .book_matching import title_match_keys as _libation_title_keys
 from .metadata.scoring import normalize_text, title_similarity
 
@@ -59,6 +61,28 @@ def _single_book_match(candidates: list[Book]) -> tuple[Book | None, bool]:
     if len(unique) == 1:
         return next(iter(unique.values())), False
     return None, len(unique) > 1
+
+
+def _series_hint(group: LibationBackupGroup) -> tuple[str, float] | None:
+    """The audio filename often has a series and volume missing from the folder."""
+    hints = set()
+    for source in group.source_paths:
+        path = PurePosixPath(source)
+        if path.suffix.lower() not in AUDIO_EXTENSIONS:
+            continue
+        metadata = filename_metadata([path.name])
+        series = metadata.get("series")
+        if series and "series_index" in metadata and (key := normalize_text(series)):
+            hints.add((key, metadata["series_index"]))
+    return next(iter(hints)) if len(hints) == 1 else None
+
+
+def _series_agrees(book: Book, series: str) -> bool:
+    # Allow store decorations such as "The ... Trilogy" and subtitles
+    # prepended to a filename's series.
+    library = normalize_text(book.series or "").removeprefix("the ")
+    source = series.removeprefix("the ")
+    return bool(library and source) and (f" {library} " in f" {source} " or f" {source} " in f" {library} ")
 
 
 def _existing_audio_options(editions: list[ImportedAudiobook]) -> list[LibationExistingAudioResponse]:
@@ -163,26 +187,36 @@ async def preview_libation_backup(source_paths: list[str], db: AsyncSession) -> 
     matches: list[LibationBackupMatchResponse] = []
     for group in groups:
         title_candidates: list[Book] = []
-        variant_candidates: list[Book] = []
+        conflict = False
         identifier_keys = _identifier_match_keys(group.product_id)
         identifier_candidates = [book for identifier in identifier_keys for book in books_by_identifier.get(identifier, [])]
         matched_book, ambiguous = _single_book_match(identifier_candidates)
         match_method = "identifier" if matched_book else None
         if not identifier_candidates:
-            title_candidates = books_by_title.get(normalize_text(group.title), [])
+            exact = books_by_title.get(normalize_text(group.title), [])
+            hint = _series_hint(group)
+            variants = [
+                book for title_key in _libation_title_keys(group.title) for book in books_by_title_variant.get(title_key, [])
+            ]
+            title_candidates = exact or variants
+            if hint:
+                series, volume = hint
+                # A web serial may have the exact folder title while the
+                # matching volume's EPUB includes a subtitle. Prefer the
+                # exact title when both agree on the series and volume.
+                by_volume = [book for book in variants if _series_agrees(book, series) and book.series_index == volume]
+                if by_volume and (len(exact) != 1 or exact[0].series):
+                    title_candidates = [book for book in exact if book in by_volume] or by_volume
             matched_book, ambiguous = _single_book_match(title_candidates)
-            match_method = "title" if matched_book else None
-            if not title_candidates:
-                variant_candidates = [
-                    book
-                    for title_key in _libation_title_keys(group.title)
-                    for book in books_by_title_variant.get(title_key, [])
-                ]
-                matched_book, ambiguous = _single_book_match(variant_candidates)
-                match_method = "title_variant" if matched_book else None
+            match_method = "title" if matched_book in exact else "title_variant"
+            # Numbering alone is weak evidence: libraries often count
+            # novellas differently. A different series warrants review.
+            if hint and matched_book and matched_book.series and not _series_agrees(matched_book, hint[0]):
+                conflict = True
+                ambiguous = True
 
         if ambiguous:
-            ambiguous_candidates = identifier_candidates or title_candidates or variant_candidates
+            ambiguous_candidates = identifier_candidates or title_candidates
             matches.append(
                 LibationBackupMatchResponse(
                     source_key=group.source_key,
@@ -191,7 +225,11 @@ async def preview_libation_backup(source_paths: list[str], db: AsyncSession) -> 
                     product_id=group.product_id,
                     file_count=len(group.source_paths),
                     status="ambiguous",
-                    detail="More than one library book has this identifier or title.",
+                    detail=(
+                        "The audio filename names a different series. Check the book before attaching this recording."
+                        if conflict
+                        else "More than one library book has this identifier or title."
+                    ),
                     candidates=[
                         _book_option(
                             book,

@@ -25,51 +25,142 @@ leaves the missing-EPUB list. The import preview shows which audiobook will rece
 ambiguous matches are flagged for correction. Re-uploading the same Libation backup skips
 editions already imported, including books that have since gained an EPUB.
 
-## Imported Human Narration
+## Import human narration
 
 The **Audiobooks** tab on every book accepts existing human-narrated audio as
 an alternative to generated speech. Upload one or more audio files, a
-chaptered M4B, or a ZIP export from Libation. Libation archives work without
-repacking: Story Manager prefers the M4B when an archive contains duplicate
-M4B and MP3 renditions, reads its CUE sheet, and extracts the Audible ASIN from
-the filename when present.
+chaptered M4B, or a ZIP export from Libation. If a Libation archive includes
+both M4B and MP3 copies, Story Manager prefers the M4B. It checks the Audible
+ASIN first. If several titles match, the series and volume in the audio filename
+can identify the right book. Check the book before importing if the series differ.
 
 Imports run on a durable background queue and are stored under
-`library/audiobooks/{book_id}/imports/{edition_id}`. The original audio is
-stored once. Tracks backed by one long M4B reference exact source ranges rather
-than creating another split or transcoded copy.
-
-The import workflow is:
+`library/audiobooks/{book_id}/imports/{edition_id}`. Story Manager keeps the
+original recording. For a file with multiple chapters, it also creates a
+seekable audio file for each chapter. A CUE sheet takes precedence over the
+markers in a single audio file.
 
 1. Select the matching library book and upload the files in **Sources**.
 2. Story Manager reads CUE or embedded chapter boundaries and matches chapter
    titles/numbers to the EPUB.
-3. Review unmatched tracks in **Track matching** and select a chapter
-   manually when needed. Credits may remain unmatched.
+3. Open **Track matching and more options** to correct individual matches.
+   Credits may remain unmatched.
 4. Select the ready human-narrated edition under **Listen & Read**. Playback
    starts at the exact source boundary, text is highlighted, and any sentence
    can be clicked to seek.
 
-The EPUB is transformed into the same stable sentence spans used by generated
-audiobooks, but importing narration does not enable or start the AI generation
-pipeline. CUE and embedded chapter boundaries are exact. Initial sentence
-boundaries are estimated from relative text length so the edition is usable
-immediately.
+Story Manager estimates sentence times from text length. If you configure
+WhisperX under **Speech-to-Text Endpoints**, it queues timestamp alignment
+after the chapter checks pass. For an existing edition, open **Sources →
+Track matching and more options**. Choose **Improve timestamps with Whisper**
+for estimated timing or **Re-align with Whisper** to update existing Whisper
+timing. Story Manager caches each track's transcript and updates the sentence
+times for the web reader and SMIL.
+Whisper can also check for a prologue in **Opening Credits** lasting at
+least two minutes, or match a prologue track to an untitled opening section.
+A **Prologue** or **Epigraph** of at least 30 seconds can also match the
+page just before chapter one when the page has a generated heading or
+repeats a title from the front matter.
+When subtitles differ, Whisper can check a numbered track against a
+unique printed number between two confirmed matches. Story Manager adds
+these matches only if at least 50 words agree and the match covers at least
+80% of both the transcript and the printed text. A track you unpaired
+manually stays unpaired.
 
-Configure **Speech-to-Text Alignment** under **Audio Settings**, then click
-**Improve Timestamps with Whisper** on a ready edition. Story Manager extracts
-each matched CUE range to a temporary 16 kHz FLAC, sends it to the configured
-WhisperX service, and caches the returned forced-aligned word transcript. An
-order-aware fuzzy aligner matches those words to canonical EPUB tokens,
-tolerating ASR substitutions, contractions, omitted text, and narration
-additions. Grounded sentence boundaries use real word timestamps; uncertain
-gaps are interpolated between anchors and remain marked as `hybrid` or
-`estimated`.
+WhisperX sometimes skips a passage and puts the next sentence too early.
+Story Manager checks for a group of unusually short estimates followed
+by a gap of at least 10 seconds in the transcript. It can transcribe that
+passage again. It tries to fit short passages into 30 seconds of audio
+with at least 1.5 seconds of context on each side. If the surrounding
+words are missing, it can retry once with 15 seconds of context on each
+side. Long passages and passages that need more words for verification
+use the wider clip directly.
+It uses the new timing only if the surrounding words still line up, at least 50 words
+match and the speech and text agree in both directions. For a shorter
+passage, the 50 words must match exactly across the passage and the
+complete sentences immediately before and after it. One more complete
+sentence on either side can supply the remaining words. A count like
+`0/1` can match “zero of one” and counts as two words. Story Manager
+keeps the chapter transcript, caches the short clip's transcript separately and
+leaves the chapter score unchanged. A pause alone does not trigger a retry.
 
-Generated SMIL is exposed by the imported-track API and uses absolute clip
-offsets into the retained source recording. Re-alignment replaces cue rows, so
-the web reader and SMIL endpoint use the improved timing without duplicating or
-repackaging the source audio.
+Some part tracks include a short quotation. A track labeled **Part I**
+can match a page that lists both **Part I** and its subtitle as separate
+headings above the quotation. Story Manager checks for a unique part number,
+the expected neighboring chapters and enough time to read the passage.
+It leaves a three-second announcement unpaired in this case.
+
+When a recording ends with a publisher announcement, Story Manager can
+stop highlighting at the last printed word. It checks the spoken ending,
+the pause and the announcement first. The entire recording still plays.
+If the last matched track includes a **Postscript**, **Bloopers** or
+**Extras** section, Story Manager checks the remaining narration against
+the text through its final sentence. It can skip a **Sequel Page** link
+before **Bloopers** or **Extras**. It leaves unspoken sections and sections
+with their own tracks alone.
+
+Some recordings include long passages that appear only as images in the
+EPUB. A narrator may describe an illustration before a chapter, read a
+chart between sentences or read a newspaper after the chapter. Story
+Manager can leave these passages unhighlighted. It looks for at least
+30 unmatched words and checks eight matching words at each printed edge.
+At the start or end of a track, the passage must span at least 25 seconds
+with a one-second pause. Between sentences it must span at least 30 seconds
+with a 1.5-second pause on both sides.
+
+A long audio-only bonus scene can bring the track score below 80%. In
+that case only the last highlight of the last matched track can end early.
+The printed text and the speech up to the final printed word must each
+score at least 90%, with at least 50 matching words and a three-second
+pause. The full recording still counts toward the track score and must
+meet the usual minimum for transcript coverage.
+
+### Recover an import or rebuild
+
+Open **Background activity** and select **Audiobooks**. Choose the filter that matches
+the problem.
+
+- Under **In progress**, a queued job may say **Waiting for a transcription
+  endpoint**. If no host accepts a connection, the job keeps its retry count.
+  A dropped connection after upload counts as one attempt for that job.
+  In both cases Story Manager releases the job, keeps completed transcripts
+  and checks service health after each cooldown. While the GPU is offline or
+  loading its model, you can cancel queued jobs and run backups. Uploads
+  resume automatically when a host is ready. Connection metrics count
+  uploads and manual endpoint tests. Automatic recovery checks leave
+  those counts and response times unchanged.
+- Under **Audio processing stopped**, read the job error. For an earlier
+  connection timeout, test the transcription endpoint before selecting
+  **Retry processing**. If a clip keeps failing on a healthy service, check
+  the recording and model settings. A damaged recording needs a clean copy.
+- Under **Needs match review**, select **Review matches** to check one edition.
+  Compare the spoken chapter openings with the EPUB. If the audio belongs
+  to another volume, check the title and series before changing any matches.
+  You can still play the recording while synchronized text is unavailable.
+
+After a matching update, filter by **Needs match review** and use search to
+narrow the list. With multiple eligible editions visible, select **Rematch to
+book text for all**. Check the titles and edition numbers. Uncheck any
+editions you want to keep as they are, such as a dramatization or an older
+recording with incorrect markers. Confirm with **Queue selected** or
+**Queue all**.
+Story Manager skips editions that no longer need review. It rereads each EPUB,
+updates automatic matches, and keeps manual matches and exclusions.
+
+If a playable edition highlights a contents page or an ad after the last chapter,
+open **Sources → Track matching and more options** for that edition and select
+**Rematch to book text**. Story Manager rereads the headings even when the
+EPUB has not changed. It can separate linked contents pages, requests for
+reviews and invitations to read a sequel sample from the chapter timing.
+
+Rematching can recover chapter headings from paragraphs and separate two
+narrated chapters that share one EPUB file. If a short section announcement
+has all the text for a longer scene, Story Manager checks the printed
+subtitle and the scene length before moving the match. A track index alone
+cannot establish a chapter number. A missing heading, conflicting
+chapter order, or poor agreement between the recording and text can still
+require review. Rematching cannot move a recording to a different book or
+correct misplaced timestamps in the original chapter markers.
 
 ### Bundled WhisperX service
 

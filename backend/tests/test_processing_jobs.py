@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from sqlalchemy import select
 
@@ -19,7 +20,9 @@ from backend.app.models import (
     SourceType,
 )
 from backend.app.services import processing_queue as processing_queue_module
+from backend.app.services.audiobook_alignment import TranscriptionInterrupted
 from backend.app.services.audiobook_match_validation import MATCH_REVIEW_PREFIX
+from backend.app.services.endpoint_pool import EndpointsCoolingDown, EndpointsUnreachable
 from backend.app.services.processing_queue import ProcessingQueue, queue_audio_reconciliation, queue_processing_job
 
 
@@ -573,6 +576,135 @@ async def _flag_matches(edition_id, db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("dropped", [False, True])
+async def test_offline_gpu_releases_the_lease_and_probes_before_claiming_more_jobs(
+    sqlite_sessionmaker, monkeypatch, dropped, caplog
+):
+    async with sqlite_sessionmaker() as db:
+        edition = await _matched_edition(db, provider="whisperx")
+        jobs = []
+        for target_id in [edition.id, edition.id + 1]:
+            job, _ = await crud.create_processing_job(
+                db,
+                job_type="align_imported_audiobook",
+                target_type="imported_audiobook",
+                target_id=target_id,
+                resource_lane="transcription",
+            )
+            jobs.append(job.id)
+        first = await crud.claim_processing_job(db, resource_lane="transcription", lease_owner="owner", lease_seconds=60)
+        assert first.id == jobs[0]
+
+    offline = EndpointsUnreachable("transcription", httpx.ConnectTimeout(""), 60)
+    align = AsyncMock(side_effect=[TranscriptionInterrupted("Disconnected") if dropped else offline, "aligned"])
+    notify = AsyncMock()
+    probe = AsyncMock(side_effect=[EndpointsCoolingDown("transcription", 23), *[offline] * 5, {"status": "ready"}])
+    monkeypatch.setattr(processing_queue_module, "SessionLocal", sqlite_sessionmaker)
+    monkeypatch.setattr(processing_queue_module, "process_alignment", align)
+    monkeypatch.setattr(processing_queue_module, "emit_notification", notify)
+    monkeypatch.setattr(processing_queue_module, "transcription_service_health", probe)
+    queue = ProcessingQueue()
+    queue._retry_backoff_seconds = 0
+    await queue._process_claimed_job(first, "owner")
+    assert not [r for r in caplog.records if r.name == processing_queue_module.__name__ and r.levelname == "ERROR"]
+
+    async with sqlite_sessionmaker() as db:
+        waiting = await db.get(ProcessingJob, first.id)
+        assert waiting.status == "queued" and waiting.attempt_count == int(dropped)
+        assert waiting.lease_owner is None and waiting.lease_expires_at is None and waiting.heartbeat_at is None
+        if dropped:
+            assert waiting.error == "Disconnected" and waiting.progress_detail == "Waiting for a transcription endpoint"
+        else:
+            assert waiting.error is None and waiting.progress_detail == str(offline)
+            assert waiting.available_at == first.available_at
+        assert await crud.request_processing_job_cancel(db, jobs[1])
+
+    # Force several offline intervals through the real worker loop. No claim
+    # should happen during the outage, even on the fourth missed connection.
+    waits = []
+    real_sleep = asyncio.sleep
+
+    async def sleep(seconds):
+        if seconds in (23, 60):
+            waits.append(seconds)
+            if len(waits) == 5:
+                async with sqlite_sessionmaker() as db:
+                    settings = await crud.audiobook.get_audiobook_settings(db)
+                    settings.transcription_base_url = "http://replacement:8002"
+                    await db.commit()
+        else:
+            await real_sleep(seconds)
+
+    monkeypatch.setattr(processing_queue_module.asyncio, "sleep", sleep)
+    claim = crud.claim_processing_job
+    claimed = []
+
+    async def claim_after_outage(db, **kwargs):
+        if claimed:
+            raise asyncio.CancelledError
+        claimed.append(probe.await_count)
+        return await claim(db, **kwargs)
+
+    monkeypatch.setattr(crud, "claim_processing_job", claim_after_outage)
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(queue._run("transcription", 1), timeout=3)
+    assert claimed == [7]
+    assert waits == [23, 60, 60, 60, 60, 60]
+    assert probe.await_args.args[0].transcription_base_url == "http://replacement:8002"
+    assert all(call.kwargs["recovery_probe"] for call in probe.await_args_list)
+    assert align.await_count == 2
+    notify.assert_not_awaited()
+    async with sqlite_sessionmaker() as db:
+        finished = await db.get(ProcessingJob, first.id)
+        assert finished.status == "completed" and finished.attempt_count == 1 + int(dropped)
+        canceled = await db.get(ProcessingJob, jobs[1])
+        assert canceled.status == "canceled" and canceled.attempt_count == 0
+
+
+@pytest.mark.asyncio
+async def test_repeated_disconnects_with_healthy_probes_still_exhaust_one_job(sqlite_sessionmaker, monkeypatch, caplog):
+    async with sqlite_sessionmaker() as db:
+        edition = await _matched_edition(db, provider="whisperx")
+        job = await queue_processing_job(
+            db=db, job_type="align_imported_audiobook", target_type="imported_audiobook", target_id=edition.id
+        )
+    align = AsyncMock(side_effect=TranscriptionInterrupted("Connection reset"))
+    probe = AsyncMock(return_value={"status": "ready"})
+    notify = AsyncMock()
+    monkeypatch.setattr(processing_queue_module, "SessionLocal", sqlite_sessionmaker)
+    monkeypatch.setattr(processing_queue_module, "process_alignment", align)
+    monkeypatch.setattr(processing_queue_module, "emit_notification", notify)
+    monkeypatch.setattr(processing_queue_module, "transcription_service_health", probe)
+    queue = ProcessingQueue()
+    queue._retry_backoff_seconds = 0
+    for _ in range(3):
+        async with sqlite_sessionmaker() as db:
+            claimed = await crud.claim_processing_job(db, resource_lane="transcription", lease_owner="w", lease_seconds=60)
+        assert claimed.id == job.id
+        await queue._process_claimed_job(claimed, "w")
+        await queue._check_transcription_recovery()
+    async with sqlite_sessionmaker() as db:
+        failed = await db.get(ProcessingJob, job.id)
+        assert failed.status == "error" and failed.attempt_count == 3 and failed.error == "Connection reset"
+    assert probe.await_count == 2  # No polling once the queue is empty.
+    notify.assert_awaited_once()
+    errors = [r for r in caplog.records if r.name == processing_queue_module.__name__ and r.levelname == "ERROR"]
+    assert len(errors) == 1 and errors[0].exc_info[0] is TranscriptionInterrupted
+
+
+@pytest.mark.asyncio
+async def test_deferral_respects_lost_lease_and_racing_cancel(sqlite_sessionmaker):
+    async with sqlite_sessionmaker() as db:
+        job, _ = await crud.create_processing_job(db, job_type="align_imported_audiobook", resource_lane="transcription")
+        await crud.claim_processing_job(db, resource_lane="transcription", lease_owner="owner", lease_seconds=60)
+        assert not await crud.defer_processing_job(db, job.id, lease_owner="stale", detail="Waiting")
+        assert job.status == "running" and job.attempt_count == 1
+        await crud.request_processing_job_cancel(db, job.id)
+        assert not await crud.defer_processing_job(db, job.id, lease_owner="owner", detail="Waiting")
+        assert job.status == "canceled" and job.lease_owner is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "job_type,payload,patch",
     [
@@ -863,6 +995,28 @@ async def test_progress_mirror_updates_the_durable_job(monkeypatch, sqlite_sessi
         assert job.progress_current == 2
         assert job.progress_total == 5
         assert job.progress_detail == "Checked 2 of 5 books"
+
+
+@pytest.mark.asyncio
+async def test_progress_poll_does_not_report_a_handled_disconnect_to_the_event_loop(monkeypatch):
+    # The interrupted upload must outlast a progress poll to reproduce this.
+    polled = asyncio.Event()
+    queue = ProcessingQueue()
+    monkeypatch.setattr(queue, "_update_progress", AsyncMock())
+    unhandled = []
+    monkeypatch.setattr(asyncio.get_running_loop(), "call_exception_handler", unhandled.append)
+
+    async def operation():
+        await polled.wait()
+        raise TranscriptionInterrupted("Disconnected")
+
+    async def snapshot():
+        polled.set()
+        return 12, 60, "Transcribing chapter 13"
+
+    with pytest.raises(TranscriptionInterrupted, match="Disconnected"):
+        await asyncio.wait_for(queue._run_with_progress_mirror(1, operation, snapshot), timeout=3)
+    assert not unhandled
 
 
 @pytest.mark.asyncio

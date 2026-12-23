@@ -41,7 +41,7 @@ from ..lifecycle import (
 from ..models import Book, BookLog, ImportedAudiobook, ImportedAudiobookTrack, ProcessingJob
 from ..logging_config import redact_text
 from ..observability_context import correlation_context
-from .audiobook_alignment import AlignmentOutcome, process_alignment
+from .audiobook_alignment import AlignmentOutcome, TranscriptionInterrupted, process_alignment
 from .audiobook_match_validation import refresh_match_reviews
 from .audiobook_import import (
     HumanAudiobookRebuildResult,
@@ -58,6 +58,7 @@ from .audiobook_tts import generate_audio_for_chapter_preview
 from .backup_barrier import backup_barrier
 from .backups import create_backup_archive, resolve_backup, verify_backup_archive
 from .cover_processing import reextract_book_cover
+from .endpoint_pool import EndpointsCoolingDown, EndpointsUnreachable
 from .metadata_jobs import process_metadata_sync_job
 from .notifications import (
     DELIVERY_JOB_TYPE,
@@ -69,7 +70,7 @@ from .notifications import (
 )
 from .series_tracking import run_series_check
 from .story_recap import generate_recap
-from .transcription_providers import transcription_provider_name
+from .transcription_providers import transcription_provider_name, transcription_service_health
 from .update_scheduler import run_web_novel_update
 from .web_novel import run_book_refresh
 from .web_novel import finish_web_novel_download
@@ -117,6 +118,8 @@ class ProcessingQueue:
         self._worker_tasks: list[asyncio.Task[None]] = []
         self._reaper_task: asyncio.Task[None] | None = None
         self._wake = asyncio.Event()
+        self._transcription_offline = False
+        self._transcription_probe = asyncio.Lock()
         self._instance_id = f"{socket.gethostname()}:{os.getpid()}:{uuid4().hex[:8]}"
         self._lease_seconds = _positive_int_env("PROCESSING_LEASE_SECONDS", 60)
         self._heartbeat_seconds = min(
@@ -228,6 +231,9 @@ class ProcessingQueue:
         while True:
             try:
                 await backup_barrier.wait_until_writes_allowed()
+                if lane == "transcription" and self._transcription_offline:
+                    await self._check_transcription_recovery()
+                    continue
                 async with SessionLocal() as db:
                     job = await crud.claim_processing_job(
                         db,
@@ -252,7 +258,9 @@ class ProcessingQueue:
             try:
                 if backup_barrier.backup_active and job.job_type != "create_backup":
                     async with SessionLocal() as db:
-                        await crud.defer_processing_job_for_backup(db, job.id, lease_owner=lease_owner)
+                        await crud.defer_processing_job(
+                            db, job.id, lease_owner=lease_owner, detail="Waiting for library backup to finish"
+                        )
                     await backup_barrier.wait_until_writes_allowed()
                     self._wake.set()
                     continue
@@ -267,14 +275,51 @@ class ProcessingQueue:
                 logger.exception("Processing %s worker could not record the outcome of job %s.", lane, job.id)
                 await asyncio.sleep(self._poll_seconds)
 
+    async def _check_transcription_recovery(self) -> None:
+        """Probe once per cooldown without a lease, open transaction or clip upload."""
+        async with self._transcription_probe:
+            if not self._transcription_offline:
+                return
+            async with SessionLocal() as db:
+                pending = await db.scalar(
+                    select(ProcessingJob.id)
+                    .where(ProcessingJob.resource_lane == "transcription", ProcessingJob.status == "queued")
+                    .limit(1)
+                )
+                settings = await crud.audiobook.get_audiobook_settings(db) if pending is not None else None
+            try:
+                if settings is not None and transcription_provider_name(settings) != "none":
+                    await transcription_service_health(settings, recovery_probe=True)
+                    logger.info("A transcription endpoint is ready. Resuming queued work.")
+            except (EndpointsCoolingDown, EndpointsUnreachable) as exc:
+                await asyncio.sleep(exc.retry_after)
+                return
+            except Exception:
+                # A responding service may reject the model or the health
+                # route. Let the regular job surface configuration errors.
+                logger.warning("Transcription health check failed; resuming normal job retries.", exc_info=True)
+            self._transcription_offline = False
+
     async def _process_claimed_job(self, job: ProcessingJob, lease_owner: str) -> None:
         try:
             detail = await self._execute_with_heartbeat(job, lease_owner)
         except asyncio.CancelledError:
             raise
+        except EndpointsUnreachable as exc:
+            # An offline GPU can stay off for hours. Keep the job cancelable
+            # and the library available for backups until a probe succeeds.
+            detail = str(exc)
+
+            async def defer_alignment() -> bool:
+                async with SessionLocal() as db:
+                    return await crud.defer_processing_job(db, job.id, lease_owner=lease_owner, detail=detail)
+
+            await self._retry_bookkeeping(defer_alignment)
+            self._transcription_offline = True
+            return
         except Exception as exc:
-            logger.exception("Processing job %s (%s) failed.", job.id, job.job_type)
             error = redact_text(str(exc))
+            interrupted = isinstance(exc, TranscriptionInterrupted)
 
             async def record_failure() -> str | None:
                 async with SessionLocal() as db:
@@ -284,9 +329,14 @@ class ProcessingQueue:
                         error,
                         lease_owner=lease_owner,
                         retry_backoff_seconds=self._retry_backoff_seconds,
+                        retry_detail="Waiting for a transcription endpoint" if interrupted else None,
                     )
 
             outcome = await self._retry_bookkeeping(record_failure)
+            if interrupted:
+                self._transcription_offline = True
+            if not interrupted or outcome == "error":
+                logger.exception("Processing job %s (%s) failed.", job.id, job.job_type)
             if outcome == "queued":
                 self._wake.set()
             elif outcome == "error" and job.job_type != DELIVERY_JOB_TYPE:
@@ -884,9 +934,8 @@ class ProcessingQueue:
         )
         try:
             while not pipeline_task.done():
-                try:
-                    await asyncio.wait_for(asyncio.shield(pipeline_task), timeout=1)
-                except asyncio.TimeoutError:
+                done, _ = await asyncio.wait({pipeline_task}, timeout=1)
+                if not done:
                     try:
                         async with SessionLocal() as db:
                             book = await db.get(Book, job.book_id)
@@ -937,10 +986,11 @@ class ProcessingQueue:
 
         task = asyncio.create_task(run_operation(), name=f"processing-operation-{job_id}")
         try:
+            # A timed-out shield can report a later, handled disconnect to
+            # the event loop. Poll without wrapping or canceling the task.
             while not task.done():
-                try:
-                    await asyncio.wait_for(asyncio.shield(task), timeout=0.5)
-                except asyncio.TimeoutError:
+                done, _ = await asyncio.wait({task}, timeout=0.5)
+                if not done:
                     await self._mirror_progress(job_id, snapshot)
             result = await task
             await self._mirror_progress(job_id, snapshot)

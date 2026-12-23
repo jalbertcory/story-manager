@@ -203,10 +203,13 @@ async def heartbeat_processing_job(
     return bool(cast(CursorResult[tuple[()]], result).rowcount)
 
 
-async def defer_processing_job_for_backup(db: AsyncSession, job_id: int, *, lease_owner: str) -> bool:
-    """Return a just-claimed job to the queue when the backup barrier won the race."""
-    job = await db.get(ProcessingJob, job_id)
+async def defer_processing_job(db: AsyncSession, job_id: int, *, lease_owner: str, detail: str) -> bool:
+    """Release the lease without spending an attempt or changing queue order."""
+    job = await db.get(ProcessingJob, job_id, with_for_update=True, populate_existing=True)
     if job is None or job.status != ProcessingJobStatus.RUNNING.value or job.lease_owner != lease_owner:
+        return False
+    if job.cancel_requested:
+        await mark_processing_job_canceled(db, job_id)
         return False
     transition_state(job, "status", PROCESSING_JOB, ProcessingJobStatus.QUEUED, context=f"processing job {job.id}")
     job.attempt_count = max(0, (job.attempt_count or 0) - 1)
@@ -214,7 +217,7 @@ async def defer_processing_job_for_backup(db: AsyncSession, job_id: int, *, leas
     job.lease_owner = None
     job.lease_expires_at = None
     job.heartbeat_at = None
-    job.progress_detail = "Waiting for library backup to finish"
+    job.progress_detail = detail
     await db.commit()
     return True
 
@@ -311,8 +314,9 @@ async def fail_processing_job(
     *,
     lease_owner: str | None = None,
     retry_backoff_seconds: int = 5,
+    retry_detail: str | None = None,
 ) -> str | None:
-    job = await db.get(ProcessingJob, job_id)
+    job = await db.get(ProcessingJob, job_id, with_for_update=True, populate_existing=True)
     if job is None or (lease_owner is not None and job.lease_owner != lease_owner):
         return None
     now = datetime.now(timezone.utc)
@@ -328,7 +332,7 @@ async def fail_processing_job(
         delay = retry_backoff_seconds * (2 ** max(0, job.attempt_count - 1))
         transition_state(job, "status", PROCESSING_JOB, ProcessingJobStatus.QUEUED, context=f"processing job {job.id}")
         job.available_at = now + timedelta(seconds=delay)
-        job.progress_detail = f"Retrying in {delay} seconds"
+        job.progress_detail = retry_detail or f"Retrying in {delay} seconds"
         job.completed_at = None
     else:
         transition_state(job, "status", PROCESSING_JOB, ProcessingJobStatus.ERROR, context=f"processing job {job.id}")
@@ -352,7 +356,9 @@ async def mark_processing_job_canceled(db: AsyncSession, job_id: int) -> None:
 
 
 async def request_processing_job_cancel(db: AsyncSession, job_id: int) -> ProcessingJob | None:
-    job = await db.get(ProcessingJob, job_id)
+    # Serialize with workers returning a running job to the queue. A queued
+    # job with cancel_requested set cannot be claimed or reaped.
+    job = await db.get(ProcessingJob, job_id, with_for_update=True, populate_existing=True)
     if job is None:
         return None
     if job.status == ProcessingJobStatus.QUEUED.value:

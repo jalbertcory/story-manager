@@ -409,6 +409,7 @@ async def bulk_imported_audiobook_action(
         ).all()
     }
     statuses = await human_edition_statuses(editions, books, db, configured=await transcription_configured(db))
+    required_action = "review_matches" if request.action == "rematch" else request.action
     by_id = {edition.id: edition for edition in editions}
     queued: list[int] = []
     skipped: list[AudiobookBulkActionSkip] = []
@@ -418,7 +419,7 @@ async def bulk_imported_audiobook_action(
             skipped.append(AudiobookBulkActionSkip(edition_id=edition_id, reason="Audiobook not found"))
             continue
         status, job = statuses[edition_id]
-        if status.next_action != request.action:
+        if status.next_action != required_action:
             skipped.append(AudiobookBulkActionSkip(edition_id=edition_id, reason=status.label))
             continue
         try:
@@ -467,6 +468,8 @@ async def _run_edition_action(
             await queue_import_retry(edition, db)
         elif action == "rebuild":
             await queue_edition_rebuild(edition, db)
+        elif action == "rematch":
+            await queue_edition_rematch(edition, book, db)
         else:
             await queue_edition_alignment(edition, db)
     except HTTPException as exc:
@@ -598,13 +601,17 @@ async def rematch_imported_audiobook(
     if edition is None:
         raise HTTPException(status_code=404, detail="Imported audiobook not found")
     book = await get_book_or_404(edition.book_id, db)
+    await queue_edition_rematch(edition, book, db)
+    return await imported_audiobook_response(edition, db)
+
+
+async def queue_edition_rematch(edition: ImportedAudiobook, book: Book, db: AsyncSession) -> None:
     if edition.status in ("queued", "importing", "aligning", "stale"):
         raise HTTPException(status_code=409, detail=f"Audiobook is already {edition.status}")
     track_count = await _track_count(edition, db)
     if not track_count:
         raise HTTPException(status_code=409, detail="This audiobook has no imported audio tracks")
     await _queue_rematch(edition, book, track_count, db)
-    return await imported_audiobook_response(edition, db)
 
 
 async def _track_count(edition: ImportedAudiobook, db: AsyncSession) -> int:

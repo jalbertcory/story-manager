@@ -3,10 +3,15 @@
 import re
 from dataclasses import dataclass
 from functools import lru_cache
+from html import unescape
 from unicodedata import category, normalize
 
-_CREDITS_RE = re.compile(r"\b(?:opening|closing|end)\s+credits?\b", re.IGNORECASE)
-
+_CREDITS_RE = re.compile(r"\b(?:opening|closing|end(?:ing)?)\s+credits?\b", re.IGNORECASE)
+CONTENTS_ENTRY_TITLE = "Contents entry"
+_PREVIEW_RE = re.compile(
+    r"^(?:sample chapters? (?:of|from)|(?:a )?preview:?|(?:a )?sneak peek (?:at|of)|(?:an? )?excerpt from)\s+\S",
+    re.IGNORECASE,
+)
 _ONES = {
     "one": 1,
     "two": 2,
@@ -39,6 +44,9 @@ _TENS = {
     "ninety": 90,
 }
 _NUMBER_WORD = "|".join([*_ONES, *_TENS, "hundred"])
+_DIVIDER_RE = re.compile(
+    rf"^\[?\s*(?:(?:part|book|section|day)\s+(?:[ivxlcdm]+|\d+|{_NUMBER_WORD})\b|interludes\s*$)", re.IGNORECASE
+)
 # Hyphen, en dash and em dash, escaped for use inside a character class.
 _DASH = "\\-\u2013\u2014"
 # "Twenty-Eight", "Thirty – Seven", "One Hundred and Five"; parsed and checked
@@ -57,6 +65,13 @@ _CHAPTER_LABEL_RE = re.compile(
     rf"\bchapter\s+(?:(?P<digits>\d+)\b|(?:(?-i:(?P<roman>[IVXLCDM]+))|(?P<words>{_SPELLED_NUMBER})){_WORD_END})",
     re.IGNORECASE,
 )
+_COMPOUND_CHAPTER_RE = re.compile(
+    rf"^(?P<words>(?:{'|'.join(_TENS)})[{_DASH}](?:{'|'.join(_ONES)}))\s+(?!and\b)", re.IGNORECASE
+)
+_SEPARATE_NUMBERING = re.compile(r"^(prologue|epilogue|bonus)\s+chapter\b", re.IGNORECASE)
+_INTERLUDE_RE = re.compile(rf"^I[{_DASH}](\d+)\s*:\s*(?=\S)", re.IGNORECASE)
+_SPELLING = re.compile(r"^licence$|^practise$|our(?=s?$)|ise(?=d?$)|isi(?=ng$)")
+_SPELLING_ALIASES = {"our": "or", "ise": "ize", "isi": "izi", "licence": "license", "practise": "practice"}
 _DECORATED_NUMBER_RE = re.compile(r"\[\s*(\d+)\s*\]|\(\s*(\d+)\s*\)")
 # A whole title that is only a number, or a number, a separator and a subtitle:
 # "12", "12. Title", "12: Title", "Twelve", "Twelve - Title". A separator is
@@ -70,7 +85,8 @@ _SPELLED_TITLE_RE = re.compile(rf"(?P<number>{_SPELLED_NUMBER})(?:(?P<separator>
 # precede; the section name identifies them, not the index.
 _SECTION_RE = re.compile(
     r"(?:prologue|epilogue|interlude|introduction|foreword|preface|afterword|"
-    r"acknowledge?ments|appendix|glossary|dedication|author'?s note|part|book)\b",
+    r"acknowledge?ments|appendix|glossary|dedication|author'?s note|"
+    rf"(?:part|book)(?=$|\s+(?:\d+|[ivxlcdm]+|{_NUMBER_WORD})\b))\b",
     re.IGNORECASE,
 )
 
@@ -91,6 +107,7 @@ class NumberedTitle:
 
 def _normalized(text: str) -> str:
     # Keep letters, numbers and combining marks from every writing system.
+    text = unescape(text).replace("&", " and ")
     value = normalize("NFC", normalize("NFC", text).casefold())
     return " ".join("".join(char if category(char)[0] in "LNM" else " " for char in value).split())
 
@@ -150,9 +167,17 @@ def _numbered_title(value: str) -> NumberedTitle | None:
     decorated = _DECORATED_NUMBER_RE.fullmatch(value)
     if decorated:
         return NumberedTitle(int(decorated.group(1) or decorated.group(2)), None, False)
-    if (label := _CHAPTER_LABEL_RE.search(value)) and (number := _chapter_label_number(label)) is not None:
-        after_label = label.end()
-        return NumberedTitle(number, _subtitle(value[after_label:]), False)
+    if label := _CHAPTER_LABEL_RE.search(value):
+        if (number := _chapter_label_number(label)) is not None:
+            after_label = label.end()
+            return NumberedTitle(number, _subtitle(value[after_label:]), False)
+        # In "Chapter Sixty-Four Nine Lives" the greedy number pattern
+        # consumes the first word of the subtitle. Only split an unambiguous
+        # hyphenated compound, never "Chapter Two and Three".
+        if label["words"] and (compound := _COMPOUND_CHAPTER_RE.match(label["words"])):
+            if number := _spelled_number(compound["words"]):
+                after_label = label.start("words") + compound.end()
+                return NumberedTitle(number, _subtitle(value[after_label:]), False)
     if _BARE_NUMBER_RE.fullmatch(value):
         return NumberedTitle(int(value), None, False)
     if (spelled := _SPELLED_TITLE_RE.fullmatch(value)) and not spelled.group("separator"):
@@ -175,6 +200,8 @@ def _parse(title: str | None) -> tuple[tuple[str, int | str] | None, NumberedTit
     # Only a complete numeric label or a chapter label counts; part titles,
     # dates and decorated numbers inside longer titles stay named.
     if (numbered := _numbered_title(value)) is not None:
+        if scope := _SEPARATE_NUMBERING.match(value):
+            return (scope[1].casefold(), numbered.number), numbered
         return ("chapter", numbered.number), numbered
     # "01 - Prologue" is the prologue, whatever its track index.
     if (rest := _after_index(value)) is not None and _SECTION_RE.match(rest):
@@ -184,13 +211,58 @@ def _parse(title: str | None) -> tuple[tuple[str, int | str] | None, NumberedTit
         return ("named", "epilogue"), None
     if "prologue" in lowered:
         return ("named", "prologue"), None
-    name = _normalized(value)
+    # Some publishers abbreviate "Interlude 1: Title" as "I-1: Title".
+    # Retain both the interlude number and its full title.
+    name = _normalized(_INTERLUDE_RE.sub(r"Interlude \1 ", value))
     return (("named", name) if name else None), None
 
 
 def numbered_title(title: str | None) -> NumberedTitle | None:
     """The chapter number a title states, if it states one; credits never do."""
     return _parse(title)[1]
+
+
+def is_preview_title(title: str | None) -> bool:
+    return bool(_PREVIEW_RE.match(" ".join((title or "").split())))
+
+
+def is_divider_title(title: str | None) -> bool:
+    """Part announcements can be brief, but a stated chapter is still narration."""
+    return bool(_DIVIDER_RE.match(title or "")) and numbered_title(title) is None
+
+
+def part_number(title: str | None) -> int | None:
+    """Recognize the same part number in Roman numerals, digits or words."""
+    label = (title or "").partition(":")[0].strip()
+    match = re.fullmatch(r"part\s+(.+)", label, re.IGNORECASE)
+    if not match:
+        return None
+    number = match[1]
+    if re.fullmatch(r"\d{1,3}", number):
+        return int(number) or None
+    return _roman_number(number.upper()) or _spelled_number(number)
+
+
+def indexed_section(title: str) -> tuple[int, str] | None:
+    """Read a possible index without treating it as a chapter number."""
+    value = title.strip()
+    index = _NUMBERED_TITLE_RE.match(value)
+    if not index:
+        return None
+    start = index.end()
+    section = value[start:]
+    return (int(index["number"]), _normalized(section)) if _SECTION_RE.match(section) else None
+
+
+def is_standalone_heading(text: str) -> bool:
+    """Only a complete heading is evidence of a chapter inside a text page."""
+    label = " ".join(text.casefold().split())
+    if label in {"prologue", "epilogue"}:
+        return True
+    if not label.startswith("chapter "):
+        return False
+    number = numbered_title(text)
+    return number is not None and not number.subtitle
 
 
 def chapter_identity(title: str | None) -> tuple[str, int | str] | None:
@@ -204,7 +276,20 @@ def chapter_identity(title: str | None) -> tuple[str, int | str] | None:
 
 
 def _subtitles_agree(first: str, second: str) -> bool:
-    return f" {first} " in f" {second} " or f" {second} " in f" {first} "
+    if f" {first} " in f" {second} " or f" {second} " in f" {first} ":
+        return True
+    # Compare common print/audio spelling variants only after the chapter
+    # numbers agree. One different name or digit must still block a match.
+    left, right = (_subtitle_words(text) for text in (first, second))
+    return bool(left) and left == right
+
+
+def _subtitle_words(text: str) -> list[str]:
+    return [
+        _SPELLING.sub(lambda match: _SPELLING_ALIASES[match[0]], word) if len(word) >= 6 else word
+        for word in text.split()
+        if word not in {"a", "an", "the"}
+    ]
 
 
 def same_chapter(first: str | None, second: str | None) -> bool:

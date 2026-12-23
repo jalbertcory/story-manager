@@ -104,7 +104,7 @@ from .processing import (  # noqa: F401
     claim_processing_job as claim_processing_job,
     complete_processing_job as complete_processing_job,
     create_processing_job as create_processing_job,
-    defer_processing_job_for_backup as defer_processing_job_for_backup,
+    defer_processing_job as defer_processing_job,
     fail_processing_job as fail_processing_job,
     get_processing_job as get_processing_job,
     get_processing_jobs as get_processing_jobs,

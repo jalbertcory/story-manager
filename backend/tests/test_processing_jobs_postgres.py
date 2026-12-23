@@ -91,6 +91,40 @@ async def test_claim_skips_a_row_another_worker_has_locked(pg):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_first", [True, False])
+@pytest.mark.parametrize("disconnected", [True, False])
+async def test_cancel_during_transcription_outage_never_strands_a_queued_job(pg, cancel_first, disconnected):
+    (job_id,) = await _queue(pg)
+    assert await _claim(pg, "worker") is not None
+
+    async def release(db):
+        if disconnected:
+            await crud.fail_processing_job(db, job_id, "Disconnected", lease_owner="worker")
+        else:
+            await crud.defer_processing_job(db, job_id, lease_owner="worker", detail="Waiting for transcription")
+
+    async def cancel(db):
+        await crud.request_processing_job_cancel(db, job_id)
+
+    first, second = (cancel, release) if cancel_first else (release, cancel)
+    async with pg.sessionmaker() as holder, pg.sessionmaker() as waiter:
+        await holder.get(ProcessingJob, job_id, with_for_update=True)
+        pid = await waiter.scalar(text("SELECT pg_backend_pid()"))
+        # Hold the row until the second writer is actually blocked. Without a
+        # locking read it can act on the old running state after the first commit.
+        async with asyncio.timeout(CLAIM_TIMEOUT_SECONDS), asyncio.TaskGroup() as tasks:
+            tasks.create_task(second(waiter))
+            while not await holder.scalar(text("SELECT pg_backend_pid() = ANY(pg_blocking_pids(:pid))"), {"pid": pid}):
+                await asyncio.sleep(0.01)
+            await first(holder)
+
+    async with pg.sessionmaker() as db:
+        job = await db.get(ProcessingJob, job_id)
+        assert job.status == "canceled" and job.cancel_requested
+        assert job.completed_at is not None and job.lease_owner is None
+
+
+@pytest.mark.asyncio
 async def test_parallel_claims_never_hand_out_the_same_job(pg):
     queued = await _queue(pg, 5)
 

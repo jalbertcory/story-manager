@@ -143,6 +143,45 @@ def test_parts_that_restart_numbering_match_by_exact_title():
     track = TrackSpec(1, "Part Two: Chapter One", Path("audio.m4b"), 0, 1000, "audio/mp4")
 
     assert _chapter_match(track, chapters) is chapters[1]
+    assert _chapter_match(TrackSpec(2, "Chapter One", Path("book.m4b"), 0, 1000, "audio/mp4"), chapters) is None
+
+
+@pytest.mark.parametrize(
+    ("track", "chapter"),
+    [
+        ("Chapter Sixty-Four: Nine Lives", "CHAPTER SIXTY-FOUR Nine Lives"),
+        ("Chapter 12: Fire and Ice", "12. Fire & Ice"),
+        ("4. One &#x2022; Two", "4. One • Two"),
+        ("Chapter 10: Part of the Team", "10. Part of the Team"),
+        ("Chapter 11: Book-Keeper", "11. Book-Keeper"),
+        ("Chapter 27: The Practice", "27. Practise"),
+        ("Chapter 4: Organizing Colors", "4. Organising Colours"),
+        ("Chapter 4: The Flavor of Tea", "4. The Flavour of the Tea"),
+        ("Chapter 12: A License", "12. A Licence"),
+        ("Interlude 3: A Detour", "I-3: A Detour"),
+        ("Epilogue Chapter 3: Home", "Epilogue Chapter Three"),
+    ],
+)
+def test_matching_label_variations(track, chapter):
+    assert same_chapter(track, chapter)
+
+
+@pytest.mark.parametrize(
+    ("track", "chapter"),
+    [
+        ("Chapter 1", "Epilogue Chapter 1"),
+        ("Chapter 3: The Third", "Bonus Chapter 3"),
+        ("1. Colors", "2. Colours"),
+        ("2. Colors of Dawn", "Chapter 2: Colours of Dusk"),
+        ("3. Mission 11", "Chapter 3: Mission 12"),
+        ("3. The Sisters", "Chapter 3: The Sister"),
+        ("Interlude 3: A Detour", "I-3: Away"),
+        ("Interlude 3: A Detour", "I-4: A Detour"),
+        ("Chapter 3", "I-3: A Detour"),
+    ],
+)
+def test_keep_distinct_numbering_and_subtitles_separate(track, chapter):
+    assert not same_chapter(track, chapter)
 
 
 def test_track_index_offset_by_a_prologue_does_not_shift_matches():
@@ -180,6 +219,26 @@ def test_real_chapter_title_is_preserved():
     soup = BeautifulSoup("<h1>Chapter 6</h1><p>Story.</p>", "html.parser")
     assert _chapter_title(item, soup, 20) == "Chapter 6"
     assert _chapter_title(item, soup, 20, {"chapter.xhtml": "[ 6 ]"}) == "[ 6 ]"
+
+
+@pytest.mark.parametrize(
+    ("markup", "toc", "expected"),
+    [
+        ('<p><img src="star.jpg"/></p><p><b>CHAPTER 2</b></p><p>The story.</p>', {}, "CHAPTER 2"),
+        ('<p><a href="toc.html">Chapter 2</a></p><p>The story.</p>', {}, "Chapter 2"),
+        ('<section role="doc-prologue"><p>Once upon a time.</p></section>', {}, "Prologue"),
+        ("<p><b>EPILOGUE</b></p><p>The story.</p>", {}, "EPILOGUE"),
+        ("<p>Title</p><p>Author</p><p>Prologue</p>", {"page.xhtml": "Start"}, "Prologue"),
+        ("<p>Chapter 2 was over.</p>", {}, "Section 8"),
+        ("<p>Story.</p><p>Chapter 2</p>", {}, "Section 8"),
+        ('<p><a href="one.html">Chapter 1</a></p><p><a href="two.html">Chapter 2</a></p>', {}, "Section 8"),
+        ('<h2 class="toc"><a href="one.html">Chapter 1</a></h2><div></div>', {}, "Contents entry"),
+        ('<h2 class="toc"><a href="back.html">Chapter 1</a></h2><p>Story.</p>', {}, "Chapter 1"),
+    ],
+)
+def test_fallback_titles_do_not_confuse_contents_links_or_prose_with_headings(markup, toc, expected):
+    item = epub.EpubHtml(file_name="page.xhtml")
+    assert _chapter_title(item, BeautifulSoup(markup, "html.parser"), 8, toc) == expected
 
 
 @pytest.mark.parametrize("title", ["Copyright", "Dedication", "Epigraph"])

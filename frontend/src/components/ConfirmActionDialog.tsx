@@ -12,6 +12,7 @@ function ConfirmActionDialog({
   busyLabel = "Working…",
   danger = false,
   isPending = false,
+  confirmDisabled = false,
   onConfirm,
   onCancel,
 }: {
@@ -22,6 +23,7 @@ function ConfirmActionDialog({
   busyLabel?: string;
   danger?: boolean;
   isPending?: boolean;
+  confirmDisabled?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
 }) {
@@ -103,7 +105,7 @@ function ConfirmActionDialog({
             type="button"
             className={danger ? "btn-danger" : ""}
             onClick={onConfirm}
-            disabled={isPending}
+            disabled={isPending || confirmDisabled}
           >
             {isPending ? busyLabel : confirmLabel}
           </button>

@@ -15,6 +15,19 @@ from .endpoint_pool import ProviderSettings, primary_provider, route_request
 SUPPORTED_TRANSCRIPTION_PROVIDERS = {"none", "whisperx"}
 
 
+class _ModelLoading(RuntimeError):
+    """The service has started but cannot accept audio yet."""
+
+
+def transcription_unavailable(exc: Exception) -> bool:
+    """A dropped response warrants a health check before another upload."""
+    if isinstance(exc.__cause__, httpx.HTTPStatusError):
+        exc = exc.__cause__
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code in {502, 503, 504}
+    return isinstance(exc, (_ModelLoading, httpx.NetworkError, httpx.TimeoutException, httpx.RemoteProtocolError))
+
+
 @dataclass(frozen=True)
 class TranscriptWord:
     text: str
@@ -81,6 +94,8 @@ async def _transcription_service_health_endpoint(settings: ProviderSettings) -> 
         health = TranscriptionHealth.model_validate(payload)
     except ValidationError as exc:
         raise RuntimeError("Transcription service returned an invalid health response.") from exc
+    if health.status == "loading":
+        raise _ModelLoading("Transcription service is loading.")
     if health.status != "ready":
         raise RuntimeError(f"Transcription service is not ready: {health.status}.")
     configured_model = settings.transcription_model
@@ -93,8 +108,14 @@ async def _transcription_service_health_endpoint(settings: ProviderSettings) -> 
     return health.model_dump(mode="json", exclude_unset=True)
 
 
-async def transcription_service_health(settings: ProviderSettings) -> dict[str, JsonValue]:
-    routed = await route_request(settings, "transcription", _transcription_service_health_endpoint)
+async def transcription_service_health(settings: ProviderSettings, *, recovery_probe: bool = False) -> dict[str, JsonValue]:
+    routed = await route_request(
+        settings,
+        "transcription",
+        _transcription_service_health_endpoint,
+        unavailable_if=transcription_unavailable,
+        recovery_probe=recovery_probe,
+    )
     payload = dict(routed.value)
     payload["endpoint"] = {
         "id": routed.endpoint.id,
@@ -157,5 +178,7 @@ async def transcribe_file(settings: ProviderSettings, audio_path: Path) -> Trans
         settings,
         "transcription",
         lambda endpoint_settings: _transcribe_file_endpoint(endpoint_settings, audio_path),
+        # Only refund an upload attempt if no host accepted a connection.
+        unavailable_if=lambda exc: isinstance(exc, (httpx.ConnectTimeout, httpx.ConnectError)),
     )
     return routed.value

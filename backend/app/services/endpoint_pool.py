@@ -69,12 +69,23 @@ class EndpointsCoolingDown(RuntimeError):
         )
 
 
+class EndpointsUnreachable(Exception):
+    """All attempted hosts are unavailable and the caller can safely wait."""
+
+    def __init__(self, capability: str, error: Exception, retry_after: float) -> None:
+        self.retry_after = max(1.0, retry_after)
+        super().__init__(f"Waiting for a {capability} endpoint ({type(error).__name__})")
+
+
 def _indicates_unhealthy_endpoint(exc: Exception) -> bool:
     """Treat every failure except a client-side HTTP rejection as an unhealthy host.
 
     A 4xx response (for example one malformed sentence) is a problem with the
     request, and cooling the endpoint would fail unrelated work that follows.
     """
+    # Providers can wrap a status error to surface the service's JSON detail.
+    if isinstance(exc.__cause__, httpx.HTTPStatusError):
+        exc = exc.__cause__
     if isinstance(exc, httpx.HTTPStatusError):
         status_code = exc.response.status_code
         return status_code >= 500 or status_code == 429
@@ -290,8 +301,15 @@ async def route_request(
     settings: ProviderSettings,
     capability: str,
     attempt: Callable[[EndpointSettings], Awaitable[T]],
+    *,
+    unavailable_if: Callable[[Exception], bool] | None = None,
+    recovery_probe: bool = False,
 ) -> RoutedResult[T]:
-    """Try available endpoints in priority order and cool failed hosts down."""
+    """Try available endpoints in order and cool failed hosts down.
+
+    Automatic recovery checks share the cooldown but don't add a request
+    metric or a warning for every minute a service stays offline.
+    """
     endpoints = configured_endpoints(settings, capability)
     if not endpoints:
         raise RuntimeError(f"No {capability} endpoints are configured in Audio & AI Configuration.")
@@ -302,28 +320,33 @@ async def route_request(
         raise EndpointsCoolingDown(capability, wait_seconds)
 
     last_error: Exception | None = None
+    all_unavailable = unavailable_if is not None
     for endpoint in available:
         key = _endpoint_key(capability, endpoint)
         started_at = time.perf_counter()
         try:
             value = await attempt(_endpoint_settings(settings, capability, endpoint))
         except Exception as exc:
-            await _record_endpoint_attempt(
-                settings,
-                capability,
-                endpoint,
-                success=False,
-                duration_ms=(time.perf_counter() - started_at) * 1000,
-                error_type=type(exc).__name__,
-            )
+            unavailable = unavailable_if is not None and unavailable_if(exc)
+            all_unavailable = all_unavailable and unavailable
+            if not recovery_probe:
+                await _record_endpoint_attempt(
+                    settings,
+                    capability,
+                    endpoint,
+                    success=False,
+                    duration_ms=(time.perf_counter() - started_at) * 1000,
+                    error_type=type(exc).__name__,
+                )
             if _indicates_unhealthy_endpoint(exc):
                 _cooldowns[key] = time.monotonic() + COOLDOWN_SECONDS
-                logger.warning(
+                log = logger.debug if recovery_probe and unavailable else logger.warning
+                log(
                     "%s endpoint %r failed and will cool down for %.0f seconds: %s",
                     capability.upper(),
                     endpoint.name or endpoint.base_url or endpoint.id,
                     COOLDOWN_SECONDS,
-                    exc,
+                    str(exc) or type(exc).__name__,
                 )
             else:
                 logger.warning(
@@ -334,17 +357,23 @@ async def route_request(
                 )
             last_error = exc
             continue
-        await _record_endpoint_attempt(
-            settings,
-            capability,
-            endpoint,
-            success=True,
-            duration_ms=(time.perf_counter() - started_at) * 1000,
-        )
+        if not recovery_probe:
+            await _record_endpoint_attempt(
+                settings,
+                capability,
+                endpoint,
+                success=True,
+                duration_ms=(time.perf_counter() - started_at) * 1000,
+            )
         _cooldowns.pop(key, None)
         return RoutedResult(value=value, endpoint=endpoint)
 
     assert last_error is not None
+    if all_unavailable:
+        # One ordinary request failure anywhere in the pool is enough to
+        # keep the normal retry limit, even if the last host is unreachable.
+        delay = min(cooldown_remaining(capability, endpoint) for endpoint in endpoints)
+        raise EndpointsUnreachable(capability, last_error, delay) from last_error
     raise last_error
 
 

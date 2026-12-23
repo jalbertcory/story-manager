@@ -3343,6 +3343,44 @@
   color: var(--text-muted);
 }
 
+.confirm-action-dialog:has(.rematch-editions) {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  max-height: calc(100dvh - 2rem);
+  padding: clamp(0.75rem, 2.5dvh, 1.25rem);
+  overflow: auto;
+}
+
+.confirm-action-body:has(.rematch-editions) {
+  display: flex;
+  flex-direction: column;
+  gap: 0.375rem;
+  overflow: auto;
+  font-size: 0.875rem;
+}
+
+.confirm-action-body:has(.rematch-editions) + .confirm-action-buttons {
+  margin-top: 0.75rem;
+}
+
+.rematch-selection {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  font-size: 0.875rem;
+}
+
+.rematch-editions {
+  grid-template-columns: minmax(0, 1fr);
+  min-height: 5rem;
+  max-height: min(24rem, 48dvh);
+  overflow-wrap: anywhere;
+  color: var(--text);
+}
+
 .job-queued-notice {
   color: var(--success);
   font-size: 0.875rem;

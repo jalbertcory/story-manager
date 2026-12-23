@@ -330,6 +330,101 @@ describe("AudiobookOverview", () => {
     );
   });
 
+  it("keeps individual review links and confirms rematching only the visible reviews", async () => {
+    const reviewed = overview.books[2]!;
+    const data: Overview = {
+      ...overview,
+      books: [
+        ...overview.books,
+        {
+          ...reviewed,
+          book_id: 6,
+          title: "Foxtrot",
+          sources: [{ ...reviewed.sources[0]!, edition_id: 61 }],
+        },
+      ],
+    };
+    const posts: unknown[] = [];
+    serve(data, (url, init) => {
+      posts.push({ url, body: JSON.parse(String(init?.body)) });
+      return Promise.resolve(jsonResponse({ queued: [11, 61], skipped: [] }));
+    });
+    renderWithClient(<AudiobookOverview />);
+    fireEvent.click(
+      await screen.findByRole("button", { name: /^Needs match review/ }),
+    );
+    expect(
+      screen.getAllByRole("link", { name: "Review matches" })[0],
+    ).toHaveAttribute("href", "/books/1/audiobooks?tab=sources");
+    fireEvent.click(
+      screen.getByRole("button", { name: "Rematch to book text for all 2" }),
+    );
+    const dialog = screen.getByRole("dialog");
+    expect(within(dialog).getByText(/manual choices/)).toBeVisible();
+    expect(posts).toEqual([]);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Queue all" }));
+    await waitFor(() =>
+      expect(posts).toEqual([
+        {
+          url: "/api/imported-audiobooks/bulk-action",
+          body: { action: "rematch", edition_ids: [11, 61] },
+        },
+      ]),
+    );
+  });
+
+  it("lets the reader exclude one edition without excluding the entire book", async () => {
+    const reviewed = overview.books[2]!;
+    const first = reviewed.sources[0]!;
+    const posts: unknown[] = [];
+    serve(
+      {
+        ...overview,
+        books: [
+          {
+            ...reviewed,
+            sources: [
+              first,
+              { ...first, edition_id: 62 },
+              source({ edition_id: 63 }),
+            ],
+          },
+        ],
+      },
+      (_, init) => {
+        posts.push(JSON.parse(String(init?.body)));
+        return Promise.resolve(jsonResponse({ queued: [62], skipped: [] }));
+      },
+    );
+    renderWithClient(<AudiobookOverview />);
+    fireEvent.click(
+      await screen.findByRole("button", { name: /^Needs match review/ }),
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: "Rematch to book text for all 2" }),
+    );
+    const dialog = within(screen.getByRole("dialog"));
+    expect(dialog.getAllByRole("checkbox")).toHaveLength(2);
+    fireEvent.click(dialog.getByRole("button", { name: "Clear selection" }));
+    expect(
+      dialog.getByRole("button", { name: "Queue selected" }),
+    ).toBeDisabled();
+    fireEvent.click(dialog.getByRole("button", { name: "Select all" }));
+    fireEvent.click(
+      dialog.getByRole("checkbox", { name: /Alpha.*Edition 11/ }),
+    );
+    expect(dialog.getByText("1 of 2 selected")).toBeVisible();
+    expect(
+      dialog.getByRole("checkbox", { name: /Alpha.*Edition 62/ }),
+    ).toBeChecked();
+    expect(posts).toEqual([]);
+    fireEvent.click(dialog.getByRole("button", { name: "Queue selected" }));
+    await waitFor(() =>
+      expect(posts).toEqual([{ action: "rematch", edition_ids: [62] }]),
+    );
+    expect(await screen.findByText(/queued for 1 audiobook\./)).toBeVisible();
+  });
+
   it("queues one action for every audiobook shown in a state", async () => {
     const bodies: unknown[] = [];
     serve(outdated, (url, init) => {

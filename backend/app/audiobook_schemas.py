@@ -46,8 +46,9 @@ AudioNextAction = Literal[
 ]
 
 
-# Next actions that queue work for a human edition and can run for many at once.
-AudioBulkAction = Literal["retry_processing", "retry_import", "rebuild", "retry_whisper", "improve_with_whisper"]
+# An individual review opens the matching screen. A bulk rematch explicitly
+# queues matching again for editions still awaiting review.
+AudioBulkAction = Literal["retry_processing", "retry_import", "rebuild", "retry_whisper", "improve_with_whisper", "rematch"]
 
 
 class AudiobookBulkActionRequest(BaseModel):

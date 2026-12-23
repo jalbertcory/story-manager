@@ -2581,7 +2581,7 @@ _EPILOGUE_WITH_BACK_MATTER = [
 ]
 
 
-def _write_epilogue_with_back_matter_epub(path: Path) -> None:
+def _write_epilogue_with_back_matter_epub(path: Path, pages: list[tuple[str, str, bool]]) -> None:
     book = epub.EpubBook()
     book.set_identifier("back-matter-test")
     book.set_title("Back Matter")
@@ -2589,7 +2589,7 @@ def _write_epilogue_with_back_matter_epub(path: Path) -> None:
     book.add_author("Author")
     spine: list[object] = ["nav"]
     toc = []
-    for index, (title, body, in_toc) in enumerate(_EPILOGUE_WITH_BACK_MATTER, start=1):
+    for index, (title, body, in_toc) in enumerate(pages, start=1):
         page = epub.EpubHtml(title=title, file_name=f"Text/page-{index}.xhtml", lang="en")
         page.content = f"<html><body>{body}</body></html>"
         book.add_item(page)
@@ -2722,11 +2722,11 @@ async def test_ingestion_groups_non_toc_spine_continuation_with_prior_chapter(db
     assert chapters[2].logical_part_order == 0
 
 
-async def _ingest_epilogue_with_back_matter(db, tmp_path, monkeypatch):
+async def _ingest_epilogue_with_back_matter(db, tmp_path, monkeypatch, pages=_EPILOGUE_WITH_BACK_MATTER):
     library_path = tmp_path / "library"
     library_path.mkdir()
     epub_path = library_path / "back-matter.epub"
-    _write_epilogue_with_back_matter_epub(epub_path)
+    _write_epilogue_with_back_matter_epub(epub_path, pages)
     book = await _make_book(
         db,
         immutable_path=str(epub_path.relative_to(library_path.parent)),
@@ -2738,6 +2738,68 @@ async def _ingest_epilogue_with_back_matter(db, tmp_path, monkeypatch):
     monkeypatch.setattr(audiobook_ingestion, "_tokenize_text", _simple_sentence_split)
     await audiobook_ingestion.ingest_epub(book.id, db)
     return book, await crud.audiobook.get_chapters_for_book(db, book.id)
+
+
+@pytest.mark.asyncio
+async def test_split_chapter_across_illustration_and_image_only_preview_cover(db, tmp_path, monkeypatch):
+    from backend.app.services.audiobook_match_validation import narrated_chapters
+
+    _book, chapters = await _ingest_epilogue_with_back_matter(
+        db,
+        tmp_path,
+        monkeypatch,
+        pages=[
+            ("Chapter 1", "<p>Story begins.</p>", True),
+            ("Chapter 1", '<img src="art.jpg"/>', False),
+            ("Chapter 1", "<p>The same chapter continues.</p>", False),
+            ("Chapter 2", "<p>Second chapter.</p>", True),
+            ("Epilogue", "<p>Story ends.</p>", True),
+            ("Preview: Another Book", '<img src="preview.jpg"/>', True),
+            ("Chapter 1", "<p>Another story begins.</p>", False),
+        ],
+    )
+    assert chapters[0].logical_chapter_key == chapters[1].logical_chapter_key
+    assert chapters[1].logical_chapter_key != chapters[2].logical_chapter_key
+    assert chapters[-1].title == "Preview: Another Book — Chapter 1"
+    assert narrated_chapters(chapters) == chapters[:-1]
+
+
+@pytest.mark.asyncio
+async def test_index_page_and_repeated_prologue_heading_share_the_narrated_text(db, tmp_path, monkeypatch):
+    _book, chapters = await _ingest_epilogue_with_back_matter(
+        db,
+        tmp_path,
+        monkeypatch,
+        pages=[
+            ("1. Prologue", "<p>1</p>", True),
+            ("PROLOGUE", "<p>The opening scene.</p>", False),
+            ("Chapter 1", "<p>The first chapter.</p>", False),
+            ("Epilogue", "<p>The ending.</p>", True),
+        ],
+    )
+    assert chapters[0].logical_chapter_key == chapters[1].logical_chapter_key
+    assert chapters[1].logical_chapter_key != chapters[2].logical_chapter_key
+
+
+@pytest.mark.asyncio
+async def test_illustrated_chapter_title_applies_to_the_first_scene_in_its_group(db, tmp_path, monkeypatch):
+    _book, chapters = await _ingest_epilogue_with_back_matter(
+        db,
+        tmp_path,
+        monkeypatch,
+        pages=[
+            ("The Storm", '<img alt="The Storm" src="storm.jpg"/>', True),
+            ("Morning", "<p>Thunder rolled.</p>", False),
+            ("Evening", "<p>The sky cleared.</p>", False),
+            ("Part II", '<img alt="Part II" src="part.jpg"/>', True),
+            ("The Garden", "<p>Flowers grow.</p>", False),
+            ("The Lake", '<img alt="The Lake" src="lake.jpg"/>', True),
+            ("Chapter 1", "<p>It began.</p>", False),
+        ],
+    )
+    assert [chapter.title for chapter in chapters] == ["The Storm", "Evening", "The Garden", "Chapter 1"]
+    assert chapters[0].logical_chapter_key == chapters[1].logical_chapter_key
+    assert chapters[1].logical_chapter_key != chapters[2].logical_chapter_key
 
 
 @pytest.mark.asyncio
@@ -2757,14 +2819,51 @@ async def test_ingestion_starts_new_groups_for_back_matter_after_the_epilogue(db
 
 
 _LONG_STORY = "<p>" + "The story goes on through the night. " * 100 + "</p>"
+_SAMPLE_PAGE = '<p>To read an exclusive excerpt from the next book, visit <a href="https://example.org">the site</a>.</p>'
+_REVIEW_NOTE = '<p>Thank you all! Please read!</p><a href="https://example.org">Consider rating and reviewing the book</a>'
 
 
 @pytest.mark.parametrize(
     "title,body,group_semantics,expected",
     [
         ("Later That Night", "<p>The story goes on.</p>", frozenset(), False),
+        ("Contents entry", '<h2 class="toc"><a href="one.html">Chapter One</a></h2>', frozenset(), True),
+        (
+            "The Crossing",
+            '<p>Table of <b>Contents</b></p><p><a href="a">Chapter 1</a></p><p><a href="b">Chapter 2</a></p>',
+            frozenset(),
+            True,
+        ),
+        (
+            "The Crossing",
+            '<p>Contents</p><a href="a">One</a><a href="b">Two</a><p>She opened the book.</p>',
+            frozenset(),
+            False,
+        ),
         ("ABOUT THE AUTHOR", "<p>The author lives with a cat.</p>", frozenset(), True),
+        ("Ars Arcanum", "<p>Appendix.</p>", frozenset(), True),
+        ("Thank You All! Please Read!", "<p>A note to readers.</p>", frozenset(), True),
+        ("Thank you! Please read!", "<p>Leave a review.</p>", frozenset(), True),
+        ("Thank You All", "<p>The story continues.</p>", frozenset(), False),
+        ("Thank You! Please Read This Letter", "<p>Dear friend,</p>", frozenset(), False),
+        ("Section 21", _REVIEW_NOTE, frozenset(), True),
+        ("Section 21", _SAMPLE_PAGE, frozenset(), True),
+        ("Section 21", _SAMPLE_PAGE + _LONG_STORY, frozenset(), False),
+        ("The Letter", _SAMPLE_PAGE, frozenset(), False),
+        ("Section 21", f'<section epub:type="chapter">{_SAMPLE_PAGE}</section>', frozenset(), False),
+        ("Section 21", _SAMPLE_PAGE.replace("https://example.org", "page.html"), frozenset(), False),
+        ("Section 21", _SAMPLE_PAGE.replace("visit", "visit us tomorrow at"), frozenset(), False),
+        ("Section 21", _REVIEW_NOTE.replace("rating and reviewing", "opening"), frozenset(), False),
+        ("Revisions done in Versions 5.0 and 6.0", "<p>Notes.</p>", frozenset(), True),
         ("Also by Someone", "<p>Another book.</p>", frozenset(), True),
+        (
+            "Section 45",
+            "<p>If you enjoyed <i>The Island</i>,<br/>be sure not to miss the thrilling sequel:</p>" + _LONG_STORY,
+            frozenset(),
+            True,
+        ),
+        ("Section 45", "<p>If you enjoyed the show, you might like the sequel.</p>", frozenset(), False),
+        ("Section 45", "<p>She read the sign. If you enjoyed our play, don't miss the sequel!</p>", frozenset(), False),
         (
             "Stay in Touch",
             '<p><a href="https://example.com/list">List</a> <a href="mailto:hello@example.com">Mail</a></p>',

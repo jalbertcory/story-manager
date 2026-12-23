@@ -3330,7 +3330,7 @@ export interface components {
              * Action
              * @enum {string}
              */
-            action: "retry_processing" | "retry_import" | "rebuild" | "retry_whisper" | "improve_with_whisper";
+            action: "retry_processing" | "retry_import" | "rebuild" | "retry_whisper" | "improve_with_whisper" | "rematch";
             /** Edition Ids */
             edition_ids: number[];
         };

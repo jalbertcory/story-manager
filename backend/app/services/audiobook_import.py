@@ -44,8 +44,16 @@ from ..models import (
 from .subprocesses import communicate_bounded
 from .media_responses import AudioProbe, ProbeChapter
 from .audiobook_ingestion import ingest_epub
-from .audiobook_chapter_titles import normalized_title, same_chapter
-from .audiobook_match_validation import MATCH_REPAIRED_PROGRESS, MATCH_REVIEW_PROGRESS, record_match_review
+from .audiobook_chapter_titles import (
+    chapter_identity,
+    indexed_section,
+    is_standalone_heading,
+    normalized_title,
+    numbered_title,
+    part_number,
+    same_chapter,
+)
+from .audiobook_match_validation import MATCH_REPAIRED_PROGRESS, MATCH_REVIEW_PROGRESS, narrated_chapters, record_match_review
 from .audiobook_metadata import enrich_audio_only_book, queue_audio_metadata_lookup
 
 logger = logging.getLogger(__name__)
@@ -444,34 +452,19 @@ async def rebuild_imported_audiobook(
     edition.progress_total = len(tracks)
     edition.progress_detail = "Preparing current book text"
     await db.commit()
-    chapters = await ensure_span_anchored_text(
-        book, db, force_ingest=(edition.pipeline_version or 0) < CURRENT_HUMAN_AUDIOBOOK_PIPELINE_VERSION
-    )
+    chapters = await ensure_span_anchored_text(book, db, force_ingest=_refresh_chapter_labels(edition))
     chapters_by_id = {chapter.id: chapter for chapter in chapters}
+    chapters = narrated_chapters(chapters)
 
-    matched_count = 0
     for index, track in enumerate(tracks, start=1):
-        # Re-run automatic matching while preserving manual and legacy/unknown
-        # corrections whose chapter still exists.
-        if track.match_method == "automatic" or track.matched_chapter_id not in chapters_by_id:
-            spec = TrackSpec(
-                sequence_order=track.sequence_order,
-                title=track.title,
-                audio_path=(LIBRARY_PATH.parent / track.audio_file_path).resolve(),
-                start_ms=track.source_start_ms,
-                end_ms=track.source_end_ms,
-                media_type=track.media_type,
-            )
-            matched = _chapter_match(spec, chapters)
-            track.matched_chapter_id = matched.id if matched else None
-            track.match_method = "automatic"
+        _update_track_match(track, chapters, chapters_by_id, preserve_legacy=True)
         track.alignment_score = None
         await rebuild_estimated_cues(track, db)
-        matched_count += int(track.matched_chapter_id is not None)
         edition.progress_current = index
         edition.progress_detail = f"Rebuilt track {index} of {len(tracks)}"
         await db.commit()
 
+    matched_count = await _finish_track_matches(tracks, chapters, db)
     transition_state(
         edition,
         "alignment_method",
@@ -865,14 +858,51 @@ async def _track_specs(audio_paths: list[Path], cue_paths: list[Path]) -> tuple[
     return specs, total_duration_ms
 
 
-def _chapter_match(spec: TrackSpec, chapters: list[AudiobookChapter]) -> AudiobookChapter | None:
+def _refresh_chapter_labels(edition: ImportedAudiobook) -> bool:
+    # A review may be the result of old TOC labels or grouping, even if
+    # the EPUB itself has not changed. Leave healthy editions up to date.
+    return bool(edition.match_review_reason) or (edition.pipeline_version or 0) < CURRENT_HUMAN_AUDIOBOOK_PIPELINE_VERSION
+
+
+def _chapter_match(spec: TrackSpec | ImportedAudiobookTrack, chapters: list[AudiobookChapter]) -> AudiobookChapter | None:
     candidates = [chapter for chapter in chapters if same_chapter(spec.title, chapter.title)]
-    if not candidates:
-        return None
+    if len(candidates) < 2:
+        return candidates[0] if candidates else None
     # Books whose parts restart numbering repeat "Chapter One"; the exact title
     # ("Part Two: Chapter One") tells them apart.
     title = normalized_title(spec.title)
-    return next((chapter for chapter in candidates if normalized_title(chapter.title) == title), candidates[0])
+    exact = [chapter for chapter in candidates if normalized_title(chapter.title) == title]
+    choices = exact or candidates
+    # Several files can carry the same title within a single TOC chapter.
+    if len({chapter.logical_chapter_key or chapter.id for chapter in choices}) == 1:
+        return choices[0]
+    return None
+
+
+def _update_track_match(
+    track: ImportedAudiobookTrack,
+    chapters: list[AudiobookChapter],
+    by_id: dict[int, AudiobookChapter],
+    *,
+    preserve_legacy: bool,
+) -> None:
+    current = by_id.get(track.matched_chapter_id) if track.matched_chapter_id is not None else None
+    if track.match_method == "manual" and (current is not None or track.matched_chapter_id is None):
+        # Explicitly unpairing an announcement is also a manual correction.
+        return
+    if preserve_legacy and track.match_method is None and current is not None and current in chapters:
+        # Before match provenance was recorded, spine position was sometimes
+        # mistaken for a chapter number. Keep unknown corrections unless the
+        # link contradicts a stated chapter number and has a unique replacement.
+        number = numbered_title(track.title)
+        if not number or number.indexed or chapter_identity(track.title) == chapter_identity(current.title):
+            return
+        if (matched := _chapter_match(track, chapters)) is None:
+            return
+    else:
+        matched = _chapter_match(track, chapters)
+    track.matched_chapter_id = matched.id if matched else None
+    track.match_method = "automatic"
 
 
 def _sentence_weight(text: str) -> int:
@@ -912,14 +942,16 @@ async def sentences_for_logical_chapter(
 
 
 async def rebuild_estimated_cues(track: ImportedAudiobookTrack, db: AsyncSession) -> int:
+    sentences = (
+        await sentences_for_logical_chapter(track.matched_chapter_id, db) if track.matched_chapter_id is not None else []
+    )
+    await _replace_estimates(track, sentences, db)
+    await db.commit()
+    return len(sentences)
+
+
+async def _replace_estimates(track: ImportedAudiobookTrack, sentences: list[AudiobookSentence], db: AsyncSession) -> None:
     await db.execute(delete(ImportedAudiobookCue).where(ImportedAudiobookCue.track_id == track.id))
-    if track.matched_chapter_id is None:
-        await db.commit()
-        return 0
-    sentences = await sentences_for_logical_chapter(track.matched_chapter_id, db)
-    if not sentences:
-        await db.commit()
-        return 0
     weights = [_sentence_weight(sentence.original_text) for sentence in sentences]
     total_weight = sum(weights)
     cumulative_weight = 0
@@ -943,8 +975,215 @@ async def rebuild_estimated_cues(track: ImportedAudiobookTrack, db: AsyncSession
             )
         )
         prior_boundary = boundary
-    await db.commit()
-    return len(sentences)
+
+
+async def _match_indexed_sections(
+    tracks: list[ImportedAudiobookTrack], chapters: list[AudiobookChapter], db: AsyncSession
+) -> None:
+    """A track index is evidence only if the printed number and subtitle both agree."""
+    used = {track.matched_chapter_id for track in tracks}
+    for track in tracks:
+        if track.match_method == "manual" or track.matched_chapter_id is not None or track.duration_ms < 120_000:
+            continue
+        section = indexed_section(track.title)
+        if (
+            not section
+            or any(same_chapter(track.title, chapter.title) for chapter in chapters)
+            or sum(indexed_section(other.title) == section for other in tracks) != 1
+        ):
+            continue
+        number, title = section
+        candidates = [chapter for chapter in chapters if chapter_identity(chapter.title) == ("chapter", number)]
+        if len(candidates) != 1 or candidates[0].id in used:
+            continue
+        chapter = candidates[0]
+        if not chapter.title or not is_standalone_heading(chapter.title):
+            continue
+        sentences = await sentences_for_logical_chapter(chapter.id, db)
+        # For example, "13. Interlude" can refer to a chapter beginning
+        # with two headings, "Chapter Thirteen" and then "Interlude".
+        if (
+            len(sentences) < 3
+            or not is_standalone_heading(sentences[0].original_text)
+            or chapter_identity(sentences[0].original_text) != ("chapter", number)
+            or normalized_title(sentences[1].original_text) != title
+        ):
+            continue
+        track.matched_chapter_id = chapter.id
+        track.match_method = "automatic"
+        await _replace_estimates(track, sentences, db)
+        await db.commit()
+        used.add(chapter.id)
+
+
+async def _match_part_epigraphs(
+    tracks: list[ImportedAudiobookTrack], chapters: list[AudiobookChapter], db: AsyncSession
+) -> None:
+    """A track labeled 'Part I' can include the quotation under 'Part I: The Sea'."""
+    for index, marker in enumerate(tracks[1:-1], 1):
+        if (
+            marker.match_method != "automatic"
+            or marker.matched_chapter_id is not None
+            or not 10_000 < marker.duration_ms <= 30_000
+            or ":" in marker.title
+        ):
+            continue
+        number = part_number(marker.title)
+        if number is None or sum(part_number(t.title) == number for t in tracks) != 1:
+            continue
+        positions = [i for i, page in enumerate(chapters) if part_number(page.title) == number]
+        if len(positions) != 1 or not 0 < positions[0] < len(chapters) - 1:
+            continue
+        pos = positions[0]
+        previous, page, following = chapters[pos - 1], chapters[pos], chapters[pos + 1]
+        before, after = tracks[index - 1], tracks[index + 1]
+        # Opening credits sometimes include the prologue. Whisper checks
+        # that track separately, after title matching has finished.
+        opening = (
+            index == 1
+            and before.matched_chapter_id is None
+            and normalized_title(before.title) == "opening credits"
+            and chapter_identity(previous.title) == ("named", "prologue")
+        )
+        if (
+            (not opening and before.matched_chapter_id != previous.id)
+            or after.matched_chapter_id != following.id
+            or not numbered_title(after.title)
+            or not same_chapter(after.title, following.title)
+            or numbered_title(page.title)
+            or any(t.matched_chapter_id == page.id for t in tracks)
+            or (page.logical_chapter_key and sum(c.logical_chapter_key == page.logical_chapter_key for c in chapters) != 1)
+        ):
+            continue
+        label, _, subtitle = (page.title or "").partition(":")
+        if not normalized_title(subtitle) or normalized_title(label) != normalized_title(marker.title):
+            continue
+        sentences = await sentences_for_logical_chapter(page.id, db)
+        if (
+            len(sentences) < 3
+            or normalized_title(sentences[0].original_text) != normalized_title(label)
+            or normalized_title(sentences[1].original_text) != normalized_title(subtitle)
+        ):
+            continue
+        # Exclude a title alone, or a short announcement before a full scene.
+        size = sum(len(s.original_text) for s in sentences)
+        if sum(len(s.original_text) for s in sentences[2:]) < 40 or not 3 <= size * 1000 / marker.duration_ms <= 18:
+            continue
+        marker.matched_chapter_id = page.id
+        await _replace_estimates(marker, sentences, db)
+        await db.commit()
+
+
+async def _check_short_markers(
+    tracks: list[ImportedAudiobookTrack], chapters: list[AudiobookChapter], db: AsyncSession
+) -> None:
+    """Keep a spoken section label from taking the entire scene's text."""
+    by_id = {chapter.id: chapter for chapter in chapters}
+    for marker, following in zip(tracks, tracks[1:]):
+        chapter_id = marker.matched_chapter_id
+        if (
+            marker.duration_ms > 10_000
+            or marker.match_method == "manual"
+            or chapter_id is None
+            or chapter_id not in by_id
+            or numbered_title(marker.title)
+            or normalized_title(marker.title) != normalized_title(by_id[chapter_id].title)
+        ):
+            continue
+        next_id = following.matched_chapter_id
+        # Some editions announce a new section before the preceding prologue.
+        # Only drop a reversed or subsecond marker if it contains no prose.
+        reversed_order = (
+            next_id is not None and next_id in by_id and by_id[next_id].chapter_number < by_id[chapter_id].chapter_number
+        )
+        if not reversed_order and marker.duration_ms >= 1_000 and next_id is not None:
+            continue
+        sentences = await sentences_for_logical_chapter(chapter_id, db)
+        title = normalized_title(marker.title).replace(" ", "")
+        if not sentences or not title:
+            continue
+        if reversed_order or marker.duration_ms < 1_000:
+            if normalized_title("".join(s.original_text for s in sentences)).replace(" ", "") != title:
+                continue
+        else:
+            # The title page must explicitly name the following track. The
+            # title itself can be split across small-cap spans in the EPUB.
+            if following.match_method == "manual" or following.duration_ms < 120_000 or numbered_title(following.title):
+                continue
+            subtitle = normalized_title(following.title)
+            if not subtitle or any(same_chapter(following.title, chapter.title) for chapter in chapters):
+                continue
+            starts = [i for i, s in enumerate(sentences) if normalized_title(s.original_text) == subtitle]
+            if len(starts) != 1 or not 1 <= starts[0] <= 10:
+                continue
+            prefix = "".join(s.original_text for s in sentences[: starts[0]])
+            if normalized_title(prefix).replace(" ", "") != title:
+                continue
+            size = sum(len(s.original_text) for s in sentences)
+            if not 5 <= size * 1000 / following.duration_ms <= 25:
+                continue
+            following.matched_chapter_id = chapter_id
+            following.match_method = "automatic"
+            await _replace_estimates(following, sentences, db)
+        marker.matched_chapter_id = None
+        marker.match_method = "automatic"
+        await _replace_estimates(marker, [], db)
+        await db.commit()
+
+
+async def _finish_track_matches(
+    tracks: list[ImportedAudiobookTrack], chapters: list[AudiobookChapter], db: AsyncSession
+) -> int:
+    """Resolve section markers and two narrated sections in one spine file.
+
+    Require a unique standalone heading and plausible relative lengths. Keep
+    the original sentence anchors and replace both sets of cues together.
+    """
+    await _match_indexed_sections(tracks, chapters, db)
+    await _check_short_markers(tracks, chapters, db)
+    await _match_part_epigraphs(tracks, chapters, db)
+    used: set[int] = set()
+    for first, second in zip(tracks, tracks[1:]):
+        chapter_id = first.matched_chapter_id
+        if (
+            chapter_id is None
+            or chapter_id in used
+            or second.matched_chapter_id is not None
+            or first.match_method == "manual"
+            or second.match_method == "manual"
+        ):
+            continue
+        prior = numbered_title(first.title)
+        if not prior or prior.indexed or not is_standalone_heading(second.title):
+            continue
+        if second.title.strip().casefold() != "epilogue" and chapter_identity(second.title) != ("chapter", prior.number + 1):
+            continue
+        if not any(chapter.id == chapter_id and same_chapter(first.title, chapter.title) for chapter in chapters):
+            continue
+        if any(same_chapter(second.title, chapter.title) for chapter in chapters):
+            continue
+        sentences = await sentences_for_logical_chapter(chapter_id, db)
+        starts = [
+            index
+            for index, sentence in enumerate(sentences)
+            if is_standalone_heading(sentence.original_text) and same_chapter(sentence.original_text, second.title)
+        ]
+        if len(starts) != 1:
+            continue
+        split = starts[0]
+        left, right = sentences[:split], sentences[split:]
+        left_size, right_size = (sum(len(sentence.original_text) for sentence in part) for part in (left, right))
+        if min(left_size, right_size) < 100 or min(first.duration_ms, second.duration_ms) <= 0:
+            continue
+        if not 0.5 <= (left_size / first.duration_ms) / (right_size / second.duration_ms) <= 2:
+            continue
+        second.matched_chapter_id = chapter_id
+        second.match_method = "automatic"
+        await _replace_estimates(first, left, db)
+        await _replace_estimates(second, right, db)
+        await db.commit()
+        used.add(chapter_id)
+    return sum(track.matched_chapter_id is not None for track in tracks)
 
 
 async def ensure_span_anchored_text(book: Book, db: AsyncSession, *, force_ingest: bool = False) -> list[AudiobookChapter]:
@@ -1024,9 +1263,10 @@ async def process_import(edition_id: int, db: AsyncSession) -> None:
         edition.progress_detail = "Preparing synchronized book text" if book.current_path else "Preparing audio tracks"
         await db.commit()
 
-        chapters = await ensure_span_anchored_text(book, db)
+        chapters = narrated_chapters(await ensure_span_anchored_text(book, db))
         await db.execute(delete(ImportedAudiobookTrack).where(ImportedAudiobookTrack.imported_audiobook_id == edition.id))
         await db.commit()
+        tracks = []
         for index, spec in enumerate(specs, start=1):
             matched = _chapter_match(spec, chapters)
             track = ImportedAudiobookTrack(
@@ -1045,13 +1285,14 @@ async def process_import(edition_id: int, db: AsyncSession) -> None:
                 duration_ms=spec.duration_ms,
             )
             db.add(track)
+            tracks.append(track)
             await db.flush()
             await rebuild_estimated_cues(track, db)
             edition.progress_current = index
             edition.progress_detail = f"Matched track {index} of {len(specs)}"
             await db.commit()
 
-        matched_count = sum(1 for spec in specs if _chapter_match(spec, chapters))
+        matched_count = await _finish_track_matches(tracks, chapters, db)
         review = await record_match_review(edition, db)
         transition_state(
             edition,
@@ -1130,9 +1371,11 @@ async def rematch_imported_audiobook(edition_id: int, db: AsyncSession) -> int:
     edition.progress_current = 0
     edition.progress_detail = "Preparing current cleaned book text"
     await db.commit()
-    chapters = await ensure_span_anchored_text(
-        book, db, force_ingest=(edition.pipeline_version or 0) < CURRENT_HUMAN_AUDIOBOOK_PIPELINE_VERSION
-    )
+    # A user can request a rematch to fix a missed heading even on an
+    # otherwise playable edition. When the text changed, multiple editions
+    # can still reuse the first ingestion of the new book version.
+    same_text = edition.matched_content_version == (book.content_version or 1)
+    chapters = await ensure_span_anchored_text(book, db, force_ingest=same_text or _refresh_chapter_labels(edition))
     result = await db.execute(
         select(ImportedAudiobookTrack)
         .where(ImportedAudiobookTrack.imported_audiobook_id == edition.id)
@@ -1142,29 +1385,18 @@ async def rematch_imported_audiobook(edition_id: int, db: AsyncSession) -> int:
     edition.progress_total = len(tracks)
     await db.commit()
 
-    chapter_ids = {chapter.id for chapter in chapters}
-    matched_count = 0
+    chapters_by_id = {chapter.id: chapter for chapter in chapters}
+    chapters = narrated_chapters(chapters)
     for index, track in enumerate(tracks, start=1):
-        if track.match_method != "manual" or track.matched_chapter_id not in chapter_ids:
-            spec = TrackSpec(
-                sequence_order=track.sequence_order,
-                title=track.title,
-                audio_path=(LIBRARY_PATH.parent / track.audio_file_path).resolve(),
-                start_ms=track.source_start_ms,
-                end_ms=track.source_end_ms,
-                media_type=track.media_type,
-            )
-            matched = _chapter_match(spec, chapters)
-            track.matched_chapter_id = matched.id if matched else None
-            track.match_method = "automatic"
+        _update_track_match(track, chapters, chapters_by_id, preserve_legacy=False)
         track.alignment_score = None
         await db.commit()
         await rebuild_estimated_cues(track, db)
-        matched_count += int(track.matched_chapter_id is not None)
         edition.progress_current = index
         edition.progress_detail = f"Rematched track {index} of {len(tracks)}"
         await db.commit()
 
+    matched_count = await _finish_track_matches(tracks, chapters, db)
     review = await record_match_review(edition, db)
     transition_state(
         edition,

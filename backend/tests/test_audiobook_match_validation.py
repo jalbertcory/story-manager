@@ -25,6 +25,7 @@ from backend.app.services.audiobook_match_validation import (
     MatchValidationError,
     imported_matching_error,
     match_coverage_error,
+    narrated_chapters,
     record_match_review,
     refresh_match_reviews,
     require_synchronized_text,
@@ -78,6 +79,34 @@ def test_all_numbered_chapters_are_required_even_above_count_tolerance():
     tracks = _tracks(100)
     tracks[50].matched_chapter_id = None
     assert "1 numbered book chapters" in match_coverage_error(tracks, _chapters(100))
+
+
+@pytest.mark.parametrize("marker", ["A Preview of Another Book", "Sample Chapters of Another Book", "Teaser"])
+def test_ignore_publisher_samples_only_after_the_ending_and_without_new_numbered_chapters(marker):
+    chapters = _chapters(13)
+    tracks = _tracks(10)
+    ending, preview, sample = chapters[-3:]
+    ending.title, preview.title, sample.title = "Epilogue", marker, "Chapter One"
+    sizes = {chapter.id: 1000 for chapter in chapters}
+    sizes[sample.id] = 50000
+    # Database reads are not necessarily in spine order.
+    assert narrated_chapters(chapters[::-1]) == chapters[:-2]
+    assert match_coverage_error(tracks, chapters, sizes) is None
+    sample.title = "Chapter Eleven"
+    assert "numbered book chapters" in match_coverage_error(tracks, chapters, sizes)
+    sample.title = "Chapter One"
+    ending.title = "Part Two"
+    assert "numbered book chapters" in match_coverage_error(tracks, chapters, sizes)
+    ending.title = "Epilogue"
+    preview.title = "Chapter 1: A Preview of Things to Come"
+    assert "numbered book chapters" in match_coverage_error(tracks, chapters, sizes)
+
+
+def test_cannot_synchronize_a_track_to_an_excluded_contents_link():
+    chapters = _chapters(3)
+    chapters[-1].title = "Contents entry"
+    assert match_coverage_error(_tracks(2), chapters) is None
+    assert "contents links" in match_coverage_error(_tracks(3), chapters)
 
 
 @pytest.mark.parametrize("mutation", ["reverse", "duplicate", "wrong_book"])
@@ -162,6 +191,55 @@ def test_long_part_track_is_not_treated_as_an_announcement():
     assert match_coverage_error(tracks, _chapters(2)) is not None
 
 
+@pytest.mark.parametrize("title", ["Part Two: The Sea", "Section 4 - Return", "Book One", "Day Three", "Interludes"])
+def test_brief_dividers_do_not_require_narrated_chapters(title):
+    tracks = _tracks(2)
+    tracks.append(ImportedAudiobookTrack(id=3, sequence_order=3, title=title, duration_ms=3000))
+    assert match_coverage_error(tracks, _chapters(2)) is None
+    tracks[-1].duration_ms = 31_000
+    assert "narration time" in match_coverage_error(tracks, _chapters(2))
+
+
+@pytest.mark.parametrize("title", ["Interlude 1: The Woods", "Part Three: Chapter 3", "Section of the City"])
+def test_brief_narration_still_needs_a_match(title):
+    tracks = _tracks(2)
+    tracks.append(ImportedAudiobookTrack(id=3, sequence_order=3, title=title, duration_ms=3000))
+    assert "narration time" in match_coverage_error(tracks, _chapters(2))
+
+
+def test_illustration_descriptions_still_count_towards_duration():
+    tracks = _tracks(2)
+    for title in ("Illustration: Map", "Image Description: Map"):
+        tracks.append(ImportedAudiobookTrack(id=len(tracks) + 1, sequence_order=len(tracks), title=title, duration_ms=40))
+    assert match_coverage_error(tracks, _chapters(2)) is None
+    tracks[2].duration_ms = 1000
+    assert "narration time" in match_coverage_error(tracks, _chapters(2))
+
+
+@pytest.mark.parametrize("bonus", ["Bonus Chapter", "Bonuc Chapter"])
+def test_only_explicit_extras_immediately_after_end_credits_are_exempt(bonus):
+    tracks = _tracks(2)
+    for title in ["Ending Credits", bonus, "Bloopers"]:
+        tracks.append(ImportedAudiobookTrack(id=len(tracks) + 1, sequence_order=len(tracks), title=title, duration_ms=90_000))
+    assert match_coverage_error(tracks[::-1], _chapters(2)) is None
+    assert "numbered book chapters" in match_coverage_error(tracks, _chapters(3))
+    tracks[2].title = "Opening Credits"
+    assert "narration time" in match_coverage_error(tracks, _chapters(2))
+    tracks[2].title = "End Credits"
+    tracks[3].title = "Bonus Chapter 3"
+    assert "narration time" in match_coverage_error(tracks, _chapters(2))
+
+
+def test_coverage_failure_does_not_round_up_to_the_required_percentage():
+    tracks = _tracks(2, numbered=False)
+    tracks[0].duration_ms = 9499
+    tracks[1].duration_ms = 501
+    tracks[1].matched_chapter_id = None
+    error = match_coverage_error(tracks, _chapters(2, numbered=False), {1: 8999, 2: 1001})
+    assert "94.9% of narration time" in error
+    assert "89.9% of book text" in error
+
+
 def test_ten_percent_unnumbered_front_matter_is_allowed():
     assert match_coverage_error(_tracks(18, numbered=False), _chapters(20, numbered=False)) is None
 
@@ -169,7 +247,11 @@ def test_ten_percent_unnumbered_front_matter_is_allowed():
 def test_poor_transcript_blocks_playback_but_allows_a_structurally_valid_retry():
     tracks = _tracks()
     tracks[5].alignment_score = 0.49
-    assert "less than 50%" in match_coverage_error(tracks, _chapters())
+    error = match_coverage_error(tracks, _chapters())
+    assert "less than 50%" in error and "Chapter 6" in error
+    for track in tracks[:4]:
+        track.alignment_score = 0.30
+    assert "Chapter 1, Chapter 2, Chapter 3 and 2 more" in match_coverage_error(tracks[::-1], _chapters())
     assert match_coverage_error(tracks, _chapters(), check_transcripts=False) is None
 
 
@@ -180,6 +262,23 @@ def test_repeated_logical_chapter_requires_disjoint_ordered_cues():
     assert match_coverage_error(tracks, _chapters(1, numbered=False), cue_ranges=ranges) is None
     ranges[2] = ((0, 4), (0, 8))
     assert "repeat a chapter" in match_coverage_error(tracks, _chapters(1, numbered=False), cue_ranges=ranges)
+
+
+def test_internal_missing_heading_stays_flagged_even_when_audio_duration_would_pass():
+    tracks, chapters = _tracks(30), _chapters(30)
+    tracks[10].matched_chapter_id = None
+    del chapters[10]
+    assert "Chapter 11 has audio but no separate heading" in match_coverage_error(tracks, chapters)
+
+
+def test_disjoint_cues_alone_cannot_contradict_the_track_number():
+    tracks = _tracks(2)
+    tracks[1].matched_chapter_id = 1
+    ranges = {1: ((0, 0), (0, 4)), 2: ((0, 5), (0, 8))}
+    for heading in ["Chapter 3", "Chapter 2 was a long time ago."]:
+        error = match_coverage_error(tracks, _chapters(1), cue_ranges=ranges, cue_headings={2: heading})
+        assert "point to different book chapters" in error
+    assert match_coverage_error(tracks, _chapters(1), cue_ranges=ranges, cue_headings={2: "Chapter Two"}) is None
 
 
 @pytest.mark.parametrize("tracks,chapters", [([], []), ([], _chapters()), (_tracks(), [])])
@@ -469,17 +568,49 @@ async def test_rebuild_and_rematch_record_incomplete_matches_for_review(db, monk
 
 
 @pytest.mark.asyncio
-async def test_rematch_keeps_manual_corrections(db, monkeypatch):
+async def test_rebuild_repairs_contradictory_legacy_links_and_keeps_manual_choices(db, monkeypatch):
     _book, edition, chapters, tracks = await _seed(db)
+    edition.source_manifest_sha256 = "a" * 64
+    edition.derived_format_version = audiobook_import.CURRENT_DERIVED_FORMAT_VERSION
+    edition.pipeline_version = audiobook_import.CURRENT_HUMAN_AUDIOBOOK_PIPELINE_VERSION
+    tracks[5].matched_chapter_id = chapters[0].id
+    tracks[5].match_method = None
+    chapters[0].title = "Section 6"
+    tracks[0].title = "Prologue"
+    tracks[0].match_method = "manual"
+    tracks[6].match_method = "manual"
+    tracks[6].matched_chapter_id = None
+    assert await record_match_review(edition, db)
+    await db.commit()
+    ingest = AsyncMock(return_value=chapters)
+    monkeypatch.setattr(audiobook_import, "ensure_span_anchored_text", ingest)
+
+    await audiobook_import.rebuild_imported_audiobook(edition.id, db)
+    assert ingest.await_args.kwargs["force_ingest"] is True
+    assert (tracks[5].matched_chapter_id, tracks[5].match_method) == (chapters[5].id, "automatic")
+    assert (tracks[0].matched_chapter_id, tracks[0].match_method) == (chapters[0].id, "manual")
+    assert (tracks[6].matched_chapter_id, tracks[6].match_method) == (None, "manual")
+    assert "1 numbered book chapters" in edition.match_review_reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("same_text", [True, False])
+async def test_rematch_keeps_manual_corrections(db, monkeypatch, same_text):
+    book, edition, chapters, tracks = await _seed(db)
+    book.content_version = 2
+    edition.pipeline_version = audiobook_import.CURRENT_HUMAN_AUDIOBOOK_PIPELINE_VERSION
+    edition.matched_content_version = 2 if same_text else 1
     tracks[5].title = "Unrecognized track"
     tracks[5].matched_chapter_id = chapters[5].id
     tracks[5].match_method = "manual"
     tracks[6].matched_chapter_id = None
     tracks[6].match_method = "automatic"
     await db.commit()
-    monkeypatch.setattr(audiobook_import, "ensure_span_anchored_text", AsyncMock(return_value=chapters))
+    ingest = AsyncMock(return_value=chapters)
+    monkeypatch.setattr(audiobook_import, "ensure_span_anchored_text", ingest)
 
     assert await audiobook_import.rematch_imported_audiobook(edition.id, db) == 20
+    ingest.assert_awaited_once_with(book, db, force_ingest=same_text)
     assert (tracks[5].matched_chapter_id, tracks[5].match_method) == (chapters[5].id, "manual")
     assert (tracks[6].matched_chapter_id, tracks[6].match_method) == (chapters[6].id, "automatic")
     assert edition.status == "ready"

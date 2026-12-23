@@ -39,6 +39,14 @@ from .audiobook_publication import (
     stage_reader_text_rendition,
 )
 from .audiobook_text import SpeechSegment, split_speech_segments
+from .audiobook_chapter_titles import (
+    CONTENTS_ENTRY_TITLE,
+    is_divider_title,
+    is_preview_title,
+    is_standalone_heading,
+    normalized_title,
+    numbered_title,
+)
 from .audiobook_match_validation import refresh_match_reviews
 
 logger = logging.getLogger(__name__)
@@ -58,12 +66,15 @@ _BACK_MATTER_TITLE_RE = re.compile(
     r"|(?:also|more|other\s+(?:books|titles|works|novels))\s+(?:by|from)"
     r"|(?:books|titles|novels)\s+by"
     r"|acknowledge?ments?"
+    r"|ars\s+arcanum"
+    r"|revisions?\s+(?:done\s+)?in\s+versions?\s+\d"
     r"|copyright"
     r"|credits"
     r"|(?:\w+\s+)?(?:advance\s+)?praise\s+for"
     r"|how\s+to\s+contact"
     r"|connect\s+with"
     r"|thanks?\s+(?:you\s+)?for\s+reading"
+    r"|thank\s+you(?:\s+all)?[!.]?\s+please\s+read(?=[.!]?$)"
     r"|what.s\s+next\s+on\s+your\s+reading\s+list"
     r"|join\s+(?:my|our|the)"
     r"|sign\s+up"
@@ -125,6 +136,13 @@ _NARRATIVE_SEMANTICS = frozenset(
 # media) are promotional back matter rather than the rest of a chapter.
 _PROMOTIONAL_PAGE_MAX_CHARS = 3000
 _PROMOTIONAL_PAGE_MIN_LINKS = 2
+_SEQUEL_PROMOTION = re.compile(
+    r"^if you enjoyed\b.{1,150}\b(?:not to miss|don['’]t miss|read on for)\b"
+    r".{0,80}\b(?:sequel|next (?:book|volume)|preview|excerpt)\b",
+    re.IGNORECASE,
+)
+_REVIEW_REQUEST = re.compile(r"^thank you(?: all)?[!.]? please read[!.](?: |$)", re.IGNORECASE)
+_SAMPLE_INVITATION = re.compile(r"\bread an? (?:exclusive )?(?:excerpt|preview)\b.{0,80}\bvisit\b", re.IGNORECASE)
 
 
 def _get_nlp() -> Language:
@@ -320,6 +338,42 @@ def _toc_title_map(toc_items: Sequence[object]) -> dict[str, str]:
     return titles
 
 
+def _contents_entry(body: Tag, heading: Tag) -> bool:
+    # Some conversions put each TOC link in a separate spine item. Many
+    # actual chapter headings also link back to the TOC, so require the TOC
+    # class and a page made up entirely of links.
+    return (
+        any(str(value).casefold().startswith("toc") for value in heading.get("class", []))
+        and heading.find("a", href=True) is not None
+        and all(node.find_parent("a", href=True) for node in body.find_all(string=True) if node.strip())
+    )
+
+
+def _plain_chapter_heading(body: Tag, *, start_page: bool) -> str | None:
+    """Recognize a section role or standalone paragraph where no heading exists."""
+    section = body.find("section")
+    for element in (body, section):
+        if isinstance(element, Tag):
+            roles = _semantic_tokens(element) & {"prologue", "epilogue"}
+            if len(roles) == 1 and (element is body or 2 * _page_text_length(element) >= _page_text_length(body)):
+                return next(iter(roles)).title()
+    # Skip empty images. On a generic "Start" page a short title block
+    # and dedication may precede the prologue.
+    for paragraph in body.find_all("p", limit=10):
+        value = " ".join(paragraph.get_text(" ", strip=True).split())
+        if not value:
+            continue
+        if paragraph.find("a", href=True) and all(
+            node.find_parent("a", href=True) for node in body.find_all(string=True) if node.strip()
+        ):
+            return None
+        if is_standalone_heading(value):
+            return value
+        if not start_page:
+            break
+    return None
+
+
 def _chapter_title(
     item: epub.EpubHtml,
     soup: BeautifulSoup,
@@ -328,13 +382,17 @@ def _chapter_title(
 ) -> str:
     href = normalize_resource_href(getattr(item, "file_name", None) or item.get_name()).casefold()
     toc_title = (toc_titles or {}).get(href, "").strip()
-    if toc_title:
+    start_page = toc_title.casefold() == "start"
+    if toc_title and not start_page:
         return toc_title
     title = (getattr(item, "title", None) or "").strip()
     if title:
         return title
     heading = soup.find(["h1", "h2", "h3"])
-    if heading:
+    body = soup.body or soup
+    if isinstance(heading, Tag):
+        if _contents_entry(body, heading):
+            return CONTENTS_ENTRY_TITLE
         value = heading.get_text(" ", strip=True)
         if value:
             return value[:500]
@@ -344,6 +402,10 @@ def _chapter_title(
         value = document_title.get_text(" ", strip=True)
         if value:
             return value[:500]
+    if label := _plain_chapter_heading(body, start_page=start_page):
+        return label
+    if toc_title:
+        return toc_title
     # A spine position is not a chapter number: front matter and split files
     # would otherwise impersonate numbered chapters during audio matching.
     return f"Section {chapter_number}"
@@ -352,6 +414,16 @@ def _chapter_title(
 def _looks_like_independent_chapter(title: str) -> bool:
     """Recognize a non-TOC spine item that should start its own logical chapter."""
     return bool(_INDEPENDENT_CHAPTER_TITLE_RE.search(" ".join(title.split())))
+
+
+def _repeats_toc_heading(title: str, toc_title: str | None) -> bool:
+    heading = normalized_title(title)
+    label = normalized_title(toc_title)
+    if heading == label:
+        return True
+    # The TOC calls the group "1. Prologue", but its first page can
+    # contain only "1" and its next page starts with "PROLOGUE".
+    return heading in {"prologue", "epilogue"} and re.fullmatch(r"\d{1,3} " + heading, label) is not None
 
 
 def _semantic_tokens(element: Tag) -> set[str]:
@@ -365,6 +437,22 @@ def _semantic_tokens(element: Tag) -> set[str]:
 
 def _page_text_length(element: Tag) -> int:
     return len(" ".join(element.get_text(" ").split()))
+
+
+def _linked_promotion(title: str, opening: str, link: Tag) -> bool:
+    """A lone link can be a citation. Require an invitation on an untitled page."""
+    if not re.fullmatch(r"Section \d+", title) or not str(link["href"]).strip().casefold().startswith(("http:", "https:")):
+        return False
+    if any(_semantic_tokens(parent) & _NARRATIVE_SEMANTICS for parent in link.parents if isinstance(parent, Tag)):
+        return False
+    label = " ".join(link.get_text(" ", strip=True).split())
+    if _REVIEW_REQUEST.match(opening):
+        return bool(re.search(r"\b(?:review(?:ing)?|rat(?:e|ing))\b", label, re.IGNORECASE))
+    invitation = _SAMPLE_INVITATION.search(opening)
+    if not invitation or not label:
+        return False
+    start = invitation.end()
+    return opening[start:].lstrip(" :").startswith(label)
 
 
 def _back_matter_semantics(body: Tag) -> frozenset[str]:
@@ -401,15 +489,24 @@ def _looks_like_back_matter(title: str, body: Tag, group_semantics: frozenset[st
     every file, so a continuation that shares its heading's roles still
     belongs to it.
     """
-    if _BACK_MATTER_TITLE_RE.search(" ".join(title.split())):
+    if title == CONTENTS_ENTRY_TITLE or _BACK_MATTER_TITLE_RE.search(" ".join(title.split())):
         return True
-    links = sum(
-        1
-        for anchor in body.find_all("a", href=True)
-        if str(anchor["href"]).strip().casefold().startswith(("http:", "https:", "mailto:"))
-    )
-    if links >= _PROMOTIONAL_PAGE_MIN_LINKS and _page_text_length(body) <= _PROMOTIONAL_PAGE_MAX_CHARS:
+    # A publisher's sequel sample can start with an invitation in ordinary
+    # prose, without a heading or TOC entry. Only check the page opening.
+    opening = " ".join(body.get_text(" ", strip=True)[:300].split())
+    if _SEQUEL_PROMOTION.match(opening):
         return True
+    anchors = body.find_all("a", href=True)
+    # A generated contents page can use the book's title and sit outside
+    # its own TOC. Keep it separate only when the links leave no story text.
+    if len(anchors) >= 2:
+        outside = " ".join(node for node in body.find_all(string=True) if not node.find_parent("a", href=True))
+        if normalized_title(outside) in {"contents", "table of contents"}:
+            return True
+    links = [a for a in anchors if str(a["href"]).strip().casefold().startswith(("http:", "https:", "mailto:"))]
+    if links and _page_text_length(body) <= _PROMOTIONAL_PAGE_MAX_CHARS:
+        if len(links) >= _PROMOTIONAL_PAGE_MIN_LINKS or _linked_promotion(title, opening, links[0]):
+            return True
     return bool(_back_matter_semantics(body) - group_semantics)
 
 
@@ -496,7 +593,10 @@ async def ingest_epub(book_id: int, db: AsyncSession) -> None:
     logical_chapter_key: str | None = None
     logical_part_order = 0
     logical_group_started_from_toc = False
+    logical_group_title: str | None = None
     logical_group_semantics: frozenset[str] = frozenset()
+    preview_heading: str | None = None
+    image_heading: str | None = None
 
     for chapter_num, item in enumerate(spine_items, start=1):
         content = item.get_content()
@@ -511,7 +611,11 @@ async def ingest_epub(book_id: int, db: AsyncSession) -> None:
             logical_chapter_key is not None
             and logical_group_started_from_toc
             and not starts_toc_chapter
-            and not _looks_like_independent_chapter(chapter_title)
+            # A split file may repeat the same chapter's document title,
+            # including on an intervening illustration.
+            and (
+                not _looks_like_independent_chapter(chapter_title) or _repeats_toc_heading(chapter_title, logical_group_title)
+            )
             and not _looks_like_back_matter(chapter_title, soup.body or soup, logical_group_semantics)
         )
         if continues_toc_chapter:
@@ -520,7 +624,9 @@ async def ingest_epub(book_id: int, db: AsyncSession) -> None:
             logical_chapter_key = stable_chapter_key(href)
             logical_part_order = 0
             logical_group_started_from_toc = starts_toc_chapter
+            logical_group_title = chapter_title
             logical_group_semantics = _back_matter_semantics(soup.body or soup)
+            image_heading = None
         content_hash = _source_content_hash(soup)
         sentence_texts = _sentence_texts(soup)
 
@@ -595,9 +701,32 @@ async def ingest_epub(book_id: int, db: AsyncSession) -> None:
         # Save modified XHTML back into the ebook item
         item.set_content(str(soup).encode("utf-8"))
         if not chapter_sentences:
+            # Image-only preview covers have a TOC title but no sentence
+            # record. Carry their label to the first page of sample text.
+            if is_preview_title(chapter_title):
+                preview_heading = chapter_title
+            # A named chapter can have an illustrated title page followed by
+            # several scenes. Retain the TOC label within this group only
+            # when the illustration independently gives the same title.
+            elif (
+                starts_toc_chapter
+                and not is_divider_title(chapter_title)
+                and normalized_title(chapter_title) not in {"", "cover"}
+                and any(
+                    normalized_title(str(img.get("alt", ""))) == normalized_title(chapter_title)
+                    for img in soup.find_all("img", alt=True)
+                )
+            ):
+                image_heading = chapter_title
             if chapter.id not in existing_chapter_ids:
                 await db.delete(chapter)
             continue
+        if preview_heading:
+            chapter_title = f"{preview_heading} — {chapter_title}"[:500]
+            preview_heading = None
+        elif image_heading and numbered_title(chapter_title) is None:
+            chapter_title = image_heading
+        image_heading = None
 
         chapter.chapter_number = chapter_num
         chapter.content_file_name = href

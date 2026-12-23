@@ -42,9 +42,11 @@ export function audioStateClass(state: AudioState) {
   return `audio-state audio-state--${TONES[state]}`;
 }
 
-// Actions that queue a job for one human edition, as opposed to links. These
-// are also the actions the bulk endpoint accepts.
-export type EditionJobAction = Schemas["AudiobookBulkActionRequest"]["action"];
+// A single edition's review action stays a link to its chapter matches.
+export type EditionJobAction = Extract<
+  AudioNextAction,
+  Schemas["AudiobookBulkActionRequest"]["action"]
+>;
 
 const EDITION_JOB_ACTIONS: ReadonlySet<string> = new Set<EditionJobAction>([
   "retry_processing",

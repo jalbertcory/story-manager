@@ -14,6 +14,123 @@ def clear_endpoint_cooldowns():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "primary_error,offline",
+    [
+        (httpx.ConnectTimeout(""), True),
+        (httpx.ReadTimeout(""), False),
+        (httpx.RemoteProtocolError("Disconnected"), False),
+        (RuntimeError("No timestamped words"), False),
+        (
+            httpx.HTTPStatusError(
+                "Invalid clip", request=httpx.Request("POST", "http://primary/transcribe"), response=httpx.Response(422)
+            ),
+            False,
+        ),
+    ],
+)
+async def test_only_defer_when_no_service_could_be_reached(monkeypatch, tmp_path, primary_error, offline):
+    from backend.app.services import transcription_providers
+
+    settings = models.AudiobookSettings(
+        transcription_endpoints=[
+            {"id": name, "name": name, "provider": "whisperx", "base_url": f"http://{name}"}
+            for name in ("primary", "fallback")
+        ]
+    )
+    calls = []
+
+    async def attempt(endpoint, _path):
+        calls.append(endpoint.transcription_base_url)
+        if len(calls) == 1:
+            raise primary_error
+        raise httpx.ConnectError("Connection refused")
+
+    monkeypatch.setattr(transcription_providers, "_transcribe_file_endpoint", attempt)
+    with pytest.raises(endpoint_pool.EndpointsUnreachable if offline else httpx.ConnectError) as raised:
+        await transcription_providers.transcribe_file(settings, tmp_path / "clip.flac")
+    assert calls == ["http://primary", "http://fallback"]
+    if offline:
+        assert 0 < raised.value.retry_after <= endpoint_pool.COOLDOWN_SECONDS
+        assert isinstance(raised.value.__cause__, httpx.ConnectError)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "outcome,wait",
+    [
+        (httpx.RemoteProtocolError("Disconnected"), True),
+        (httpx.ReadTimeout(""), True),
+        (httpx.ReadError("Connection reset"), True),
+        (502, True),
+        (503, True),
+        (504, True),
+        ("loading", True),
+        (401, False),
+        (404, False),
+        ("invalid", False),
+    ],
+)
+async def test_health_checks_wait_through_outages_but_surface_configuration_errors(monkeypatch, outcome, wait):
+    from backend.app.services import transcription_providers
+
+    settings = models.AudiobookSettings(transcription_provider="whisperx", transcription_base_url="http://asr")
+
+    async def health(client, url, **kwargs):
+        if isinstance(outcome, Exception):
+            raise outcome
+        request = httpx.Request("GET", url)
+        if isinstance(outcome, int):
+            return httpx.Response(outcome, request=request, json={"detail": "Server response"})
+        return httpx.Response(200, request=request, json={"status": outcome})
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", health)
+    with pytest.raises(endpoint_pool.EndpointsUnreachable if wait else RuntimeError):
+        await transcription_providers.transcription_service_health(settings)
+    if wait:
+        with pytest.raises(endpoint_pool.EndpointsCoolingDown):
+            await transcription_providers.transcription_service_health(settings)
+
+
+@pytest.mark.asyncio
+async def test_recovery_checks_share_cooldowns_without_polluting_request_metrics(monkeypatch, sqlite_sessionmaker, caplog):
+    from backend.app.services import transcription_providers
+
+    monkeypatch.setattr(endpoint_metrics, "SessionLocal", sqlite_sessionmaker)
+    async with sqlite_sessionmaker() as db:
+        settings = models.AudiobookSettings(transcription_provider="whisperx", transcription_base_url="http://asr")
+        db.add(settings)
+        await db.commit()
+
+    async def offline(_settings):
+        raise httpx.ConnectError("Offline")
+
+    async def ready(_settings):
+        return {"status": "ready"}
+
+    monkeypatch.setattr(transcription_providers, "_transcription_service_health_endpoint", offline)
+    with pytest.raises(endpoint_pool.EndpointsUnreachable):
+        await transcription_providers.transcription_service_health(settings, recovery_probe=True)
+    with pytest.raises(endpoint_pool.EndpointsCoolingDown):
+        await endpoint_pool.route_request(settings, "transcription", ready)
+    endpoint_pool.reset_cooldowns()
+    monkeypatch.setattr(transcription_providers, "_transcription_service_health_endpoint", ready)
+    assert (await transcription_providers.transcription_service_health(settings, recovery_probe=True))["status"] == "ready"
+    assert not [r for r in caplog.records if r.name == endpoint_pool.__name__ and r.levelname == "WARNING"]
+    async with sqlite_sessionmaker() as db:
+        assert await db.scalar(select(models.AiEndpointRequestMetric)) is None
+
+    # A failed upload and a successful manual endpoint test still count.
+    with pytest.raises(httpx.ConnectError):
+        await endpoint_pool.route_request(settings, "transcription", offline)
+    assert "Offline" in caplog.text
+    await endpoint_pool.probe_endpoints(settings, "transcription", ready)
+    async with sqlite_sessionmaker() as db:
+        rows = await db.scalars(select(models.AiEndpointRequestMetric).order_by(models.AiEndpointRequestMetric.id))
+        assert [row.success for row in rows] == [False, True]
+
+
+@pytest.mark.asyncio
 async def test_priority_endpoint_falls_back_and_is_skipped_during_cooldown(monkeypatch):
     now = 1000.0
     monkeypatch.setattr(endpoint_pool.time, "monotonic", lambda: now)
