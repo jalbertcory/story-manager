@@ -138,8 +138,13 @@ def install_fanficfare_timing() -> None:
         send = self.super_request
         with timed_solver_request(url, solver_url, "fanficfare") as page_timer:
 
-            def send_timing_session_setup(*args: Any, **kwargs: Any) -> Any:
-                if (kwargs.get("json") or {}).get("cmd") != "sessions.create":
+            def send_solver_request(*args: Any, **kwargs: Any) -> Any:
+                payload = kwargs.get("json") or {}
+                command = payload.get("cmd")
+                # TRAWL counts the request body bytes and rejects an explicit null.
+                if command == "request.get" and "postData" in payload and payload["postData"] is None:
+                    kwargs["json"] = {key: value for key, value in payload.items() if key != "postData"}
+                if command != "sessions.create":
                     return send(*args, **kwargs)
                 setup_started = time.monotonic()
                 try:
@@ -151,7 +156,7 @@ def install_fanficfare_timing() -> None:
                 finally:
                     page_timer.exclude(time.monotonic() - setup_started)
 
-            self.super_request = send_timing_session_setup
+            self.super_request = send_solver_request
             try:
                 return original(self, method, url, headers=headers, parameters=parameters)
             finally:

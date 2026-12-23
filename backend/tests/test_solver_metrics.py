@@ -103,6 +103,38 @@ async def test_fanficfare_solver_requests_are_timed_individually(monkeypatch, sq
     assert (failed.success, failed.error_type) == (False, "HTTPErrorFFF")
 
 
+@pytest.mark.parametrize(
+    ("method", "parameters", "body_fields"),
+    [
+        ("GET", None, {}),
+        ("GET", {"page": "2"}, {"postData": "page=2"}),
+        ("POST", {"title": "a story"}, {"postData": "title=a+story"}),
+    ],
+)
+def test_fanficfare_solver_request_body(monkeypatch, mocker, method, parameters, body_fields):
+    from fanficfare.fetchers.fetcher_flaresolverr_proxy import FlareSolverr_ProxyFetcher
+    from fanficfare.fetchers.fetcher_requests import RequestsFetcher
+
+    monkeypatch.setattr(FlareSolverr_ProxyFetcher, "request", FlareSolverr_ProxyFetcher.request)
+    target = "https://example.com/story"
+    response = {
+        "status": "ok",
+        "solution": {"status": 200, "url": target, "cookies": [], "response": "<html></html>"},
+    }
+    send = mocker.patch.object(RequestsFetcher, "request", return_value=MagicMock(json=response))
+    solver_metrics.install_fanficfare_timing()
+    fetcher = FlareSolverr_ProxyFetcher(lambda key, default=None: default, lambda key, default=None: [])
+
+    assert fetcher.request(method, target, parameters=parameters).content == "<html></html>"
+    assert send.call_args.kwargs["json"] == {
+        "cmd": f"request.{method.lower()}",
+        "url": target,
+        "maxTimeout": 59000,
+        "cookies": [],
+        **body_fields,
+    }
+
+
 @pytest.mark.asyncio
 async def test_fanficfare_session_setup_is_timed_apart_from_the_page(monkeypatch, sqlite_sessionmaker):
     from fanficfare import exceptions
